@@ -267,7 +267,7 @@ fn resample_channel_into(channel: &TelemetryChannel, mode: ResampleMode<'_>, out
     let mut cursor = 0usize;
     match mode {
         ResampleMode::Continuous => {
-            for (index, slot) in out.chunks_exact_mut(8).enumerate() {
+            for (index, slot) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
                 let value = resampled_value_with_mode(
                     samples,
                     max_gap,
@@ -275,11 +275,11 @@ fn resample_channel_into(channel: &TelemetryChannel, mode: ResampleMode<'_>, out
                     index as f64 / frequency_hz,
                     &mut cursor,
                 );
-                slot.copy_from_slice(&sanitize_finite(value).to_le_bytes());
+                *slot = sanitize_finite(value).to_le_bytes();
             }
         }
         ResampleMode::State => {
-            for (index, slot) in out.chunks_exact_mut(8).enumerate() {
+            for (index, slot) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
                 let value = resampled_value_with_mode(
                     samples,
                     max_gap,
@@ -287,11 +287,11 @@ fn resample_channel_into(channel: &TelemetryChannel, mode: ResampleMode<'_>, out
                     index as f64 / frequency_hz,
                     &mut cursor,
                 );
-                slot.copy_from_slice(&sanitize_finite(value).to_le_bytes());
+                *slot = sanitize_finite(value).to_le_bytes();
             }
         }
         other => {
-            for (index, slot) in out.chunks_exact_mut(8).enumerate() {
+            for (index, slot) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
                 let value = resampled_value_with_mode(
                     samples,
                     max_gap,
@@ -299,7 +299,7 @@ fn resample_channel_into(channel: &TelemetryChannel, mode: ResampleMode<'_>, out
                     index as f64 / frequency_hz,
                     &mut cursor,
                 );
-                slot.copy_from_slice(&sanitize_finite(value).to_le_bytes());
+                *slot = sanitize_finite(value).to_le_bytes();
             }
         }
     }
@@ -353,8 +353,8 @@ pub fn encode_channels(
     let (mut bytes, data_offsets) = allocate_and_write_header(&specs, session, max_output_bytes)?;
     for (channel, data_offset) in channels.iter().zip(data_offsets) {
         let out = &mut bytes[data_offset..data_offset + channel.values.len() * 8];
-        for (value, slot) in channel.values.iter().zip(out.chunks_exact_mut(8)) {
-            slot.copy_from_slice(&sanitize_finite(*value).to_le_bytes());
+        for (value, slot) in channel.values.iter().zip(out.as_chunks_mut::<8>().0) {
+            *slot = sanitize_finite(*value).to_le_bytes();
         }
     }
     Ok(bytes)

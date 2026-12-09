@@ -627,14 +627,10 @@ impl<'a> StreamDecoder<'a> {
                     }
                     let frequency = group.frequency_hz;
                     let sample_bytes = &packet.payload[4..body];
-                    for (entry, raw_bytes) in group.entries.iter().zip(sample_bytes.chunks_exact(4))
+                    for (entry, &raw_bytes) in
+                        group.entries.iter().zip(sample_bytes.as_chunks::<4>().0)
                     {
-                        let raw = u32::from_be_bytes([
-                            raw_bytes[0],
-                            raw_bytes[1],
-                            raw_bytes[2],
-                            raw_bytes[3],
-                        ]);
+                        let raw = u32::from_be_bytes(raw_bytes);
                         let value = match entry.data_type {
                             ValueType::F32 => {
                                 let raw_f32 = f32::from_bits(raw);

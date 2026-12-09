@@ -32,12 +32,6 @@ enum ConversionMode {
     PartialRawBundle,
 }
 
-enum PostDownloadClear {
-    NotRequested,
-    SkippedPartial,
-    Outcome(SocketAddr, Box<Result<EraseResult, CaptureError>>),
-}
-
 enum Finished {
     Scan(Result<DiscoveryReport, String>),
     Inspect(SocketAddr, Result<DeviceInspection, CaptureError>),
@@ -47,7 +41,6 @@ enum Finished {
         raw: Option<PathBuf>,
         raw_diagnostics: Vec<String>,
         result: Result<ConversionResult, ConversionError>,
-        clear: PostDownloadClear,
     },
     WorkerFailed,
 }
@@ -82,7 +75,6 @@ struct DownloadSnapshot {
     endpoint: SocketAddr,
     systems: Vec<u8>,
     destination: PathBuf,
-    clear_after_download: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -99,7 +91,6 @@ pub struct M1DownloadUi {
     inspected: Option<InspectedDevice>,
     selected: [bool; 8],
     destination: Option<PathBuf>,
-    clear_after_download: bool,
     confirm_clear: Option<ClearSnapshot>,
     job: Option<Job>,
     download_started: Option<Instant>,
@@ -251,20 +242,8 @@ impl M1DownloadUi {
             }
         });
         let clear_snapshot = self.clear_snapshot();
-        if clear_snapshot.is_err() {
-            self.clear_after_download = false;
-        }
         if self.confirm_clear.as_ref() != clear_snapshot.as_ref().ok() {
             self.confirm_clear = None;
-        }
-        if self.inspected.is_some() {
-            ui.add_enabled(
-                !busy && clear_snapshot.is_ok(),
-                egui::Checkbox::new(
-                    &mut self.clear_after_download,
-                    "Clear logs from device after download",
-                ),
-            );
         }
         let snapshot = self.download_snapshot();
         let reason = snapshot.as_ref().err().cloned();
@@ -296,7 +275,7 @@ impl M1DownloadUi {
                 ui.colored_label(
                     ui.visuals().warn_fg_color,
                     format!(
-                        "Clear saved logs on {}?",
+                        "Clear all saved logs on {}?",
                         format_system_list(&pending.systems)
                     ),
                 );
@@ -506,7 +485,6 @@ impl M1DownloadUi {
     fn invalidate_inspection(&mut self) {
         self.inspected = None;
         self.selected = [false; 8];
-        self.clear_after_download = false;
         self.confirm_clear = None;
     }
 
@@ -578,12 +556,10 @@ impl M1DownloadUi {
             .destination
             .clone()
             .ok_or("Choose a destination folder.")?;
-        let clear_after_download = self.clear_after_download && self.clear_snapshot().is_ok();
         Ok(DownloadSnapshot {
             endpoint,
             systems,
             destination,
-            clear_after_download,
         })
     }
 
@@ -639,7 +615,7 @@ impl M1DownloadUi {
             let mut last_capture_emit: Option<(CaptureStage, Instant)> = None;
             let result = download_raw(
                 snapshot.endpoint,
-                snapshot.systems.clone(),
+                snapshot.systems,
                 &snapshot.destination,
                 &CaptureLimits::default(),
                 COMMAND_TIMEOUT,
@@ -666,7 +642,7 @@ impl M1DownloadUi {
                         &raw.directory,
                         &snapshot.destination,
                         &ConversionLimits::default(),
-                        cancellation.clone(),
+                        cancellation,
                         |progress| {
                             let now = Instant::now();
                             let stage = progress.stage;
@@ -681,34 +657,10 @@ impl M1DownloadUi {
                             }
                         },
                     );
-                    let clear = if !snapshot.clear_after_download {
-                        PostDownloadClear::NotRequested
-                    } else {
-                        match &converted {
-                            Ok(done) if done.manifest.state == ConversionState::Complete => {
-                                let erase = erase_logging_systems(
-                                    snapshot.endpoint,
-                                    snapshot.systems,
-                                    &CaptureLimits::default(),
-                                    ERASE_TIMEOUT,
-                                    cancellation,
-                                    |progress| {
-                                        if tx.try_send(JobEvent::Erasing(progress)).is_ok() {
-                                            ctx.request_repaint();
-                                        }
-                                    },
-                                );
-                                PostDownloadClear::Outcome(snapshot.endpoint, Box::new(erase))
-                            }
-                            Ok(_) => PostDownloadClear::SkippedPartial,
-                            Err(_) => PostDownloadClear::NotRequested,
-                        }
-                    };
                     Finished::Converted {
                         raw: Some(raw.directory),
                         raw_diagnostics: raw.manifest.diagnostics,
                         result: converted,
-                        clear,
                     }
                 }
             }
@@ -770,7 +722,6 @@ impl M1DownloadUi {
                 .then_some(source),
                 raw_diagnostics: Vec::new(),
                 result,
-                clear: PostDownloadClear::NotRequested,
             }
         });
     }
@@ -922,7 +873,6 @@ impl M1DownloadUi {
                 }
             }
             Finished::Cleared(endpoint, Ok(result)) => {
-                self.clear_after_download = false;
                 if let Some(after) = result.after {
                     self.apply_refreshed_inspection(endpoint, after);
                 } else {
@@ -964,9 +914,7 @@ impl M1DownloadUi {
                 raw,
                 raw_diagnostics,
                 result,
-                clear,
             } => {
-                self.clear_after_download = false;
                 match result {
                     Ok(result) => {
                         let count = result.manifest.files.len();
@@ -975,49 +923,13 @@ impl M1DownloadUi {
                         } else {
                             "recordings"
                         };
-                        let base_status = if result.manifest.state == ConversionState::Partial {
+                        self.status = if result.manifest.state == ConversionState::Partial {
                             format!("Recovered {count} {noun} (partial).")
                         } else {
                             format!("Saved {count} {noun}.")
                         };
                         self.details.extend(raw_diagnostics);
                         self.details.extend(result.manifest.warnings);
-                        self.status = match clear {
-                            PostDownloadClear::NotRequested => base_status,
-                            PostDownloadClear::SkippedPartial => {
-                                format!("{base_status} Device logs were not cleared.")
-                            }
-                            PostDownloadClear::Outcome(endpoint, outcome) => match *outcome {
-                                Ok(erase) => {
-                                    if let Some(after) = erase.after {
-                                        self.apply_refreshed_inspection(endpoint, after);
-                                    } else {
-                                        self.invalidate_inspection();
-                                    }
-                                    self.details.extend(erase.diagnostics);
-                                    format!("Saved {count} {noun} and cleared device logs.")
-                                }
-                                Err(error) => {
-                                    if !matches!(
-                                        error.kind,
-                                        CaptureErrorKind::ErasePermissionDenied(_)
-                                            | CaptureErrorKind::InvalidInput(_)
-                                    ) {
-                                        self.invalidate_inspection();
-                                    }
-                                    match &error.kind {
-                                        CaptureErrorKind::Cancelled => {
-                                            format!("{base_status} Clearing cancelled.")
-                                        }
-                                        kind => {
-                                            format!(
-                                                "{base_status} Could not clear device logs: {kind}"
-                                            )
-                                        }
-                                    }
-                                }
-                            },
-                        };
                         self.recordings = result
                             .manifest
                             .files
@@ -1228,7 +1140,6 @@ mod tests {
                     directory: output.clone(),
                     manifest_diagnostic: None,
                 }),
-                clear: PostDownloadClear::NotRequested,
             });
             assert_eq!(ui.result_directory, output.or_else(|| Some(raw.clone())));
             assert!(ui.status.contains("unsupported recording"));
@@ -1412,7 +1323,6 @@ mod tests {
         ui.inspected.as_mut().unwrap().summary.erase_allowed[0] = true;
 
         // Post-clear refresh updates inspected sector counts and unselects empty systems.
-        ui.clear_after_download = true;
         let after = DeviceInspection {
             endpoint: endpoint.to_string(),
             permissions_available: true,
@@ -1438,7 +1348,6 @@ mod tests {
             }),
         ));
         assert_eq!(ui.status, "Cleared logs on System 1.");
-        assert!(!ui.clear_after_download);
         assert_eq!(ui.selected, [false; 8]);
         assert_eq!(
             ui.inspected.as_ref().unwrap().summary.systems[0].sector_count,
