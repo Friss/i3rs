@@ -2,7 +2,7 @@
 
 use sha2::{Digest, Sha256};
 
-use super::super::xcp::ByteOrder;
+use super::super::xcp::{AddressGranularity, ByteOrder};
 use super::*;
 
 pub(super) struct RecoverySettings {
@@ -12,12 +12,24 @@ pub(super) struct RecoverySettings {
     pub systems: Vec<u8>,
 }
 
-struct CommittedRecord {
-    extension: u8,
-    address: u32,
-    length: usize,
-    digest: [u8; 32],
-    name: String,
+pub(super) struct CommittedRecord {
+    pub extension: u8,
+    pub address: u32,
+    pub length: usize,
+    pub digest: [u8; 32],
+    pub name: String,
+}
+
+impl CommittedRecord {
+    pub fn from_bytes(extension: u8, address: u32, name: String, bytes: &[u8]) -> Self {
+        Self {
+            extension,
+            address,
+            length: bytes.len(),
+            digest: Sha256::digest(bytes).into(),
+            name,
+        }
+    }
 }
 
 pub(super) struct RecoveringReader<'a> {
@@ -29,7 +41,7 @@ pub(super) struct RecoveringReader<'a> {
     committed: Vec<CommittedRecord>,
     attempts: u8,
     fast_upload: Option<bool>,
-    fast_upload_params: Option<(ByteOrder, u16)>,
+    fast_upload_params: Option<(ByteOrder, u16, AddressGranularity)>,
     // Retain all old local ports, including failed handshakes, for this capture.
     // retire() prevents their Drop from disconnecting the replacement session.
     retired: Vec<XcpClient>,
@@ -65,14 +77,8 @@ impl<'a> RecoveringReader<'a> {
         &self.initial.info_bytes
     }
 
-    pub fn commit(&mut self, extension: u8, address: u32, name: &str, bytes: &[u8]) {
-        self.committed.push(CommittedRecord {
-            extension,
-            address,
-            length: bytes.len(),
-            digest: Sha256::digest(bytes).into(),
-            name: name.into(),
-        });
+    pub fn needs_fast_upload_verification(&self) -> bool {
+        self.fast_upload.is_none()
     }
 
     pub fn verify_fast_upload(
@@ -80,6 +86,7 @@ impl<'a> RecoveringReader<'a> {
         (extension, address): (u8, u32),
         standard: &[u8],
         position: &CaptureProgress,
+        writer: &mut RecordWriter,
         diagnostics: &mut Vec<String>,
         progress: &mut impl FnMut(CaptureProgress),
     ) -> Result<(), CaptureErrorKind> {
@@ -107,7 +114,11 @@ impl<'a> RecoveringReader<'a> {
             Ok(bytes) if bytes == standard => {
                 self.fast_upload = Some(true);
                 let params = self.client.parameters();
-                self.fast_upload_params = Some((params.byte_order, params.max_dto));
+                self.fast_upload_params = Some((
+                    params.byte_order,
+                    params.max_dto,
+                    params.address_granularity,
+                ));
                 diagnostics.push("Verified M1 Fast Upload byte for byte against standard XCP. Using indexed blocks for eligible records.".into());
                 return Ok(());
             }
@@ -131,15 +142,17 @@ impl<'a> RecoveringReader<'a> {
         diagnostics.push(format!(
             "M1 Fast Upload verification failed ({failure}); reconnecting for standard XCP reads."
         ));
-        self.recover(position, diagnostics, progress)
+        self.recover(position, writer, diagnostics, progress)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn read_record(
         &mut self,
         extension: u8,
         address: u32,
         cap: usize,
         position: &CaptureProgress,
+        writer: &mut RecordWriter,
         diagnostics: &mut Vec<String>,
         progress: &mut impl FnMut(CaptureProgress),
     ) -> Result<Vec<u8>, CaptureErrorKind> {
@@ -158,11 +171,11 @@ impl<'a> RecoveringReader<'a> {
                     diagnostics.push(format!(
                         "M1 Fast Upload stopped ({error}); reconnecting for standard XCP reads."
                     ));
-                    self.recover(position, diagnostics, progress)?;
+                    self.recover(position, writer, diagnostics, progress)?;
                 }
                 Err(error) if transient(&error) => {
                     diagnostics.push(format!("Transient read failure at extension 0x{extension:02x}, selector 0x{address:08x}: {error}"));
-                    self.recover(position, diagnostics, progress)?;
+                    self.recover(position, writer, diagnostics, progress)?;
                     // Restart from SET_MTA and the record header, discarding the
                     // failed attempt's bytes. No offset arithmetic is inferred.
                 }
@@ -174,9 +187,14 @@ impl<'a> RecoveringReader<'a> {
     fn recover(
         &mut self,
         position: &CaptureProgress,
+        writer: &mut RecordWriter,
         diagnostics: &mut Vec<String>,
         progress: &mut impl FnMut(CaptureProgress),
     ) -> Result<(), CaptureErrorKind> {
+        // Drain any in-flight background writes so every committed record has
+        // its exact SHA-256 digest before source validation runs, and surface
+        // any disk write failure immediately instead of reconnecting.
+        self.committed.extend(writer.flush()?);
         loop {
             check_cancelled(&self.settings.cancellation)?;
             if self.attempts >= self.limits.max_reconnects {
@@ -248,11 +266,12 @@ impl<'a> RecoveringReader<'a> {
             && (
                 self.client.parameters().byte_order,
                 self.client.parameters().max_dto,
+                self.client.parameters().address_granularity,
             ) != prev_fast_params
         {
             self.fast_upload = Some(false);
             diagnostics.push(
-                "Negotiated XCP byte order or max DTO changed on reconnect; disabling Fast Upload for standard XCP reads."
+                "Negotiated XCP byte order, max DTO or address granularity changed on reconnect; disabling Fast Upload for standard XCP reads."
                     .into(),
             );
         }
@@ -262,14 +281,16 @@ impl<'a> RecoveringReader<'a> {
             self.limits,
             &mut self.budget,
         )?;
-        let info = LogInfo::parse_with_limit(&prepared.info_bytes, self.limits.max_records)?;
-        // Recheck rights before touching any logging sectors on this connection.
-        selected_plans(
-            &info,
-            &prepared.summary,
-            &self.settings.systems,
-            self.limits.max_sectors,
-        )?;
+        // Recheck rights first so revoked permissions fail with PermissionDenied
+        // rather than SourceChanged.
+        for &id in &self.settings.systems {
+            if !prepared.summary.download_allowed[usize::from(id)] {
+                return Err(CaptureErrorKind::PermissionDenied(id));
+            }
+        }
+        // Compare complete logging-info and permission records before checking
+        // sector count limits so boundary growth beyond max_sectors is reported
+        // accurately as SourceChanged (inconsistent) rather than SectorLimitExceeded.
         if prepared.info_bytes != self.initial.info_bytes
             || prepared.permissions_bytes != self.initial.permissions_bytes
         {
@@ -277,6 +298,13 @@ impl<'a> RecoveringReader<'a> {
                 "logging information or active-user permissions".into(),
             ));
         }
+        let info = LogInfo::parse_with_limit(&prepared.info_bytes, self.limits.max_records)?;
+        selected_plans(
+            &info,
+            &prepared.summary,
+            &self.settings.systems,
+            self.limits.max_sectors,
+        )?;
         for record in &self.committed {
             check_cancelled(&self.settings.cancellation)?;
             let remaining_budget = self.budget.limit.saturating_sub(self.budget.used);

@@ -700,3 +700,28 @@ fn assert_fast_test_sectors(result: &CaptureResult) {
         );
     }
 }
+
+#[test]
+fn boundary_growth_past_max_sectors_during_recovery_reports_source_changed() {
+    let device = Device::new(Fault::Boundaries);
+    let base = TestDirectory::new();
+    let error = capture(
+        &device,
+        &base,
+        &CaptureLimits {
+            max_sectors: 2,
+            ..Default::default()
+        },
+        CancellationToken::default(),
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error.kind, CaptureErrorKind::SourceChanged(_)),
+        "expected SourceChanged, got {:?}",
+        error.kind
+    );
+    let saved = manifest(&error.bundle_directory.unwrap());
+    assert_eq!(saved.state, CaptureState::Inconsistent);
+    let _ = device.finish();
+}

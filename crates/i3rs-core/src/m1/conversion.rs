@@ -23,7 +23,7 @@ pub const CONVERSION_FORMAT: &str = "i3rs.m1.converted-recordings.v1";
 const LD_HEADER_SIZE: usize = 0x6e2;
 const MAX_FILES: usize = 10_000;
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
-const IO_CHUNK: usize = 64 * 1024;
+const IO_CHUNK: usize = 256 * 1024;
 static DIRECTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
@@ -496,7 +496,7 @@ fn read_bounded(
     bytes
         .try_reserve_exact(expected)
         .map_err(|_| "could not allocate bounded M1 input buffer")?;
-    let mut chunk = [0; IO_CHUNK];
+    let mut chunk = vec![0u8; IO_CHUNK];
     loop {
         check_cancelled(cancellation)?;
         let available = limit - bytes.len();
@@ -573,21 +573,23 @@ impl<W: Write> Write for LimitedWriter<W> {
 }
 
 fn write_manifest(path: &Path, manifest: &ConversionManifest) -> Result<(), String> {
-    let file = OpenOptions::new()
+    let mut writer = LimitedWriter {
+        inner: Vec::new(),
+        remaining: MAX_MANIFEST_BYTES,
+    };
+    serde_json::to_writer_pretty(&mut writer, manifest).map_err(|error| error.to_string())?;
+    writer.write_all(b"\n").map_err(io_error)?;
+    let bytes = writer.inner;
+    let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
         .map_err(io_error)?;
-    let mut writer = LimitedWriter {
-        inner: file,
-        remaining: MAX_MANIFEST_BYTES,
-    };
     let result = (|| -> Result<(), String> {
-        serde_json::to_writer_pretty(&mut writer, manifest).map_err(|error| error.to_string())?;
-        writer.write_all(b"\n").map_err(io_error)?;
-        writer.inner.sync_all().map_err(io_error)
+        file.write_all(&bytes).map_err(io_error)?;
+        file.sync_all().map_err(io_error)
     })();
-    drop(writer);
+    drop(file);
     if result.is_err() {
         // Creation succeeded above, so this partial file is ours. A
         // preexisting destination fails create_new before reaching this point.

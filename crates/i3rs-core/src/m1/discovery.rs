@@ -31,7 +31,8 @@ pub struct Interface {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
-    /// An IPv6 scope is retained even when the address is not link-local.
+    /// IPv6 link-local addresses retain their interface scope ID; non-link-local
+    /// addresses clear `scope_id` to zero while preserving `interfaces`.
     pub address: SocketAddr,
     pub interfaces: Vec<Interface>,
 }

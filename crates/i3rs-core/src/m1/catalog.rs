@@ -74,17 +74,21 @@ pub fn parse_catalog(xml: &[u8], max_items: usize) -> Result<Catalog, String> {
             .map_err(|error| format!("Invalid TuneConfig XML: {error}"))?
         {
             Event::Start(element) => {
-                let name = element_name(element.name().as_ref())?;
-                let attributes = attributes(&element, &reader)?;
-                parser.start(name, &attributes)?;
+                let raw_name = element.name();
+                let name = validate_name(raw_name.as_ref())?;
+                parser.start(name, &element, &reader)?;
             }
             Event::Empty(element) => {
-                let name = element_name(element.name().as_ref())?;
-                let attributes = attributes(&element, &reader)?;
-                parser.start(name.clone(), &attributes)?;
-                parser.end(&name)?;
+                let raw_name = element.name();
+                let name = validate_name(raw_name.as_ref())?;
+                parser.start(name, &element, &reader)?;
+                parser.end(name.as_bytes())?;
             }
-            Event::End(element) => parser.end(&element_name(element.name().as_ref())?)?,
+            Event::End(element) => {
+                let raw_name = element.name();
+                let name = validate_name(raw_name.as_ref())?;
+                parser.end(name.as_bytes())?;
+            }
             Event::DocType(_) => {
                 return Err("TuneConfig DTDs and external entities are unsupported".into());
             }
@@ -147,21 +151,23 @@ pub fn parse_catalog(xml: &[u8], max_items: usize) -> Result<Catalog, String> {
     parser.finish()
 }
 
-fn element_name(bytes: &[u8]) -> Result<String, String> {
+fn validate_name(bytes: &[u8]) -> Result<&str, String> {
     if bytes.len() > 256 {
         return Err("TuneConfig element name is too long".into());
     }
-    std::str::from_utf8(bytes)
-        .map(str::to_owned)
-        .map_err(|error| format!("Invalid XML element name: {error}"))
+    std::str::from_utf8(bytes).map_err(|error| format!("Invalid XML element name: {error}"))
 }
 
-type Attributes = BTreeMap<String, String>;
-
-fn attributes(element: &BytesStart<'_>, reader: &Reader<&[u8]>) -> Result<Attributes, String> {
-    let mut result = BTreeMap::new();
-    for attribute in element.attributes() {
-        if result.len() >= 64 {
+fn scan_attributes<F>(
+    element: &BytesStart<'_>,
+    reader: &Reader<&[u8]>,
+    mut on_attr: F,
+) -> Result<(), String>
+where
+    F: FnMut(&str, &str) -> Result<(), String>,
+{
+    for (count, attribute) in element.attributes().enumerate() {
+        if count >= 64 {
             return Err("Too many attributes on a TuneConfig element".into());
         }
         let attribute =
@@ -169,20 +175,17 @@ fn attributes(element: &BytesStart<'_>, reader: &Reader<&[u8]>) -> Result<Attrib
         if attribute.value.len() > MAX_ATTRIBUTE_BYTES {
             return Err("TuneConfig attribute exceeds its byte limit".into());
         }
-        let key = element_name(attribute.key.as_ref())?;
+        let key = validate_name(attribute.key.as_ref())?;
         let value = attribute
             .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, reader.decoder())
-            .map_err(|error| format!("Invalid TuneConfig attribute value: {error}"))?
-            .into_owned();
-        result.insert(key, value);
+            .map_err(|error| format!("Invalid TuneConfig attribute value: {error}"))?;
+        on_attr(key, value.as_ref())?;
     }
-    Ok(result)
+    Ok(())
 }
 
-fn required<'a>(attributes: &'a Attributes, key: &str) -> Result<&'a str, String> {
-    attributes
-        .get(key)
-        .map(String::as_str)
+fn require_attr(value: Option<String>, key: &str) -> Result<String, String> {
+    value
         .filter(|value| !value.is_empty())
         .ok_or_else(|| format!("TuneConfig element is missing {key}"))
 }
@@ -196,6 +199,51 @@ fn number(text: &str) -> Result<u32, String> {
     value.map_err(|_| format!("Invalid TuneConfig unsigned integer: {text}"))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TagKind {
+    TuneConfig,
+    System,
+    TargetModel,
+    Events,
+    Event,
+    EnumTable,
+    Enum,
+    EnumItem,
+    Properties,
+    Value,
+    Address,
+    DefaultLocale,
+    BuiltIn,
+    Other,
+}
+
+impl TagKind {
+    fn from_name(name: &str) -> Self {
+        match name {
+            "TuneConfig" => Self::TuneConfig,
+            "System" => Self::System,
+            "TargetModel" => Self::TargetModel,
+            "Events" => Self::Events,
+            "Event" => Self::Event,
+            "EnumTable" => Self::EnumTable,
+            "Enum" => Self::Enum,
+            "EnumItem" => Self::EnumItem,
+            "Properties" => Self::Properties,
+            "Value" => Self::Value,
+            "Address" => Self::Address,
+            "DefaultLocale" => Self::DefaultLocale,
+            _ if name.starts_with("BuiltIn.") => Self::BuiltIn,
+            _ => Self::Other,
+        }
+    }
+}
+
+struct TagEntry {
+    start: usize,
+    len: usize,
+    kind: TagKind,
+}
+
 struct Value {
     depth: usize,
     kind: Option<String>,
@@ -205,7 +253,7 @@ struct Value {
 
 struct Item {
     depth: usize,
-    kind: String,
+    is_io_resource_param: bool,
     path: String,
     output: Option<String>,
     properties_depth: Option<usize>,
@@ -228,7 +276,8 @@ struct EnumTable {
 }
 
 struct Parser {
-    tags: Vec<String>,
+    tag_bytes: Vec<u8>,
+    tags: Vec<TagEntry>,
     items: Vec<Item>,
     current_enum: Option<EnumTable>,
     enums: BTreeMap<u32, Arc<BTreeMap<i32, String>>>,
@@ -245,8 +294,9 @@ struct Parser {
 impl Parser {
     fn new(max_items: usize) -> Self {
         Self {
-            tags: Vec::new(),
-            items: Vec::new(),
+            tag_bytes: Vec::with_capacity(1024),
+            tags: Vec::with_capacity(32),
+            items: Vec::with_capacity(16),
             current_enum: None,
             enums: BTreeMap::new(),
             channels: BTreeMap::new(),
@@ -277,39 +327,52 @@ impl Parser {
         Ok(())
     }
 
-    fn start(&mut self, name: String, attributes: &Attributes) -> Result<(), String> {
+    fn start(
+        &mut self,
+        name: &str,
+        element: &BytesStart<'_>,
+        reader: &Reader<&[u8]>,
+    ) -> Result<(), String> {
         self.nodes += 1;
         if self.nodes > MAX_NODES || self.tags.len() >= MAX_DEPTH {
             return Err("TuneConfig XML node/depth budget exceeded".into());
         }
+        let kind = TagKind::from_name(name);
         if self.tags.is_empty() {
-            if self.root_seen || name != "TuneConfig" {
+            if self.root_seen || kind != TagKind::TuneConfig {
                 return Err("Expected one TuneConfig XML root".into());
             }
             self.root_seen = true;
         }
-        self.tags.push(name.clone());
+        let start = self.tag_bytes.len();
+        self.tag_bytes.extend_from_slice(name.as_bytes());
+        self.tags.push(TagEntry {
+            start,
+            len: name.len(),
+            kind,
+        });
         let depth = self.tags.len();
-        let parent_is_properties = self
-            .tags
-            .get(depth.saturating_sub(2))
-            .is_some_and(|tag| tag == "Properties");
-        let parent_is_value = self
-            .tags
-            .get(depth.saturating_sub(2))
-            .is_some_and(|tag| tag == "Value");
-        if name.starts_with("BuiltIn.") {
-            let segment = required(attributes, "Name")?;
+        let parent_kind = depth.checked_sub(2).map(|index| self.tags[index].kind);
+
+        if kind == TagKind::BuiltIn {
+            let mut item_name: Option<String> = None;
+            scan_attributes(element, reader, |key, value| {
+                if key == "Name" {
+                    item_name = Some(value.to_owned());
+                }
+                Ok(())
+            })?;
+            let segment = require_attr(item_name, "Name")?;
             let path = match self.items.last() {
                 Some(parent) => format!("{}.{}", parent.path, segment),
-                None => segment.to_owned(),
+                None => segment,
             };
             if path.len() > MAX_ATTRIBUTE_BYTES {
                 return Err("TuneConfig item path is too long".into());
             }
             self.items.push(Item {
                 depth,
-                kind: name,
+                is_io_resource_param: name == "BuiltIn.IOResourceParameter",
                 path,
                 output: None,
                 properties_depth: None,
@@ -321,32 +384,60 @@ impl Parser {
             });
             return Ok(());
         }
-        if self.tags.len() == 2
-            && name == "EnumTable"
-            && attributes
-                .get("Namespace")
-                .is_some_and(|namespace| namespace != "_DataType")
-        {
-            return Err("Unsupported TuneConfig enum namespace".into());
+
+        if depth == 2 && kind == TagKind::EnumTable {
+            let mut bad_namespace = false;
+            scan_attributes(element, reader, |key, value| {
+                if key == "Namespace" && value != "_DataType" {
+                    bad_namespace = true;
+                }
+                Ok(())
+            })?;
+            if bad_namespace {
+                return Err("Unsupported TuneConfig enum namespace".into());
+            }
+            return Ok(());
         }
-        if self.path_is(&["TuneConfig", "EnumTable", "Enum"]) {
+
+        if self.path_is(&[TagKind::TuneConfig, TagKind::EnumTable, TagKind::Enum]) {
             self.consume_item()?;
+            let mut id_text: Option<String> = None;
+            scan_attributes(element, reader, |key, value| {
+                if key == "ID" {
+                    id_text = Some(value.to_owned());
+                }
+                Ok(())
+            })?;
+            let id = number(&require_attr(id_text, "ID")?)?;
             self.current_enum = Some(EnumTable {
                 depth,
-                id: number(required(attributes, "ID")?)?,
+                id,
                 labels: BTreeMap::new(),
             });
-        } else if let Some(table) = &self.current_enum
+            return Ok(());
+        }
+
+        if let Some(table) = &self.current_enum
             && depth == table.depth + 1
-            && name == "EnumItem"
+            && kind == TagKind::EnumItem
         {
             self.consume_item()?;
-            let label = required(attributes, "Name")?.trim().to_owned();
+            let mut name_attr: Option<String> = None;
+            let mut value_attr: Option<String> = None;
+            scan_attributes(element, reader, |key, value| {
+                match key {
+                    "Name" => name_attr = Some(value.to_owned()),
+                    "Value" => value_attr = Some(value.to_owned()),
+                    _ => {}
+                }
+                Ok(())
+            })?;
+            let label = require_attr(name_attr, "Name")?.trim().to_owned();
             if label.is_empty() {
                 return Err("TuneConfig enum item name cannot be blank".into());
             }
             self.text_budget(label.len())?;
-            let value = required(attributes, "Value")?
+            let value = require_attr(value_attr, "Value")?
                 .parse::<i32>()
                 .map_err(|_| "Invalid TuneConfig signed enum value")?;
             if self
@@ -359,10 +450,29 @@ impl Parser {
             {
                 return Err("Duplicate TuneConfig enum value".into());
             }
-        } else if self.path_is(&["TuneConfig", "System", "TargetModel", "Events", "Event"]) {
+            return Ok(());
+        }
+
+        if self.path_is(&[
+            TagKind::TuneConfig,
+            TagKind::System,
+            TagKind::TargetModel,
+            TagKind::Events,
+            TagKind::Event,
+        ]) {
             self.consume_item()?;
-            let index = number(required(attributes, "Index")?)?;
-            let period: f64 = required(attributes, "Period")?
+            let mut index_attr: Option<String> = None;
+            let mut period_attr: Option<String> = None;
+            scan_attributes(element, reader, |key, value| {
+                match key {
+                    "Index" => index_attr = Some(value.to_owned()),
+                    "Period" => period_attr = Some(value.to_owned()),
+                    _ => {}
+                }
+                Ok(())
+            })?;
+            let index = number(&require_attr(index_attr, "Index")?)?;
+            let period: f64 = require_attr(period_attr, "Period")?
                 .parse()
                 .map_err(|_| "Invalid TuneConfig event period")?;
             let raw_rate = period.recip();
@@ -382,52 +492,101 @@ impl Parser {
             if self.events.insert(index, rate).is_some() {
                 return Err("Duplicate TuneConfig event index".into());
             }
+            return Ok(());
         }
+
         if let Some(item) = self.items.last_mut() {
-            match name.as_str() {
-                "Properties" if depth == item.depth + 1 => {
+            match kind {
+                TagKind::Properties if depth == item.depth + 1 => {
+                    let mut output = None;
+                    scan_attributes(element, reader, |key, value| {
+                        if key == "ItemValue" {
+                            output = Some(value.to_owned());
+                        }
+                        Ok(())
+                    })?;
                     if item.properties_depth.replace(depth).is_some() {
                         return Err("Duplicate direct TuneConfig Properties".into());
                     }
-                    item.output = attributes.get("ItemValue").cloned();
+                    item.output = output;
+                    return Ok(());
                 }
-                "Value" if parent_is_properties && item.properties_depth == Some(depth - 1) => {
+                TagKind::Value
+                    if parent_kind == Some(TagKind::Properties)
+                        && item.properties_depth == Some(depth - 1) =>
+                {
+                    let mut value_kind = None;
+                    let mut unit = String::new();
+                    let mut enum_id_attr: Option<String> = None;
+                    scan_attributes(element, reader, |key, value| {
+                        match key {
+                            "Type" => value_kind = Some(value.to_owned()),
+                            "Unit" => {
+                                unit.clear();
+                                unit.push_str(value);
+                            }
+                            "EnumID" => enum_id_attr = Some(value.to_owned()),
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
                     if item.value.is_some() {
                         return Err("Duplicate direct TuneConfig Value".into());
                     }
                     item.value = Some(Value {
                         depth,
-                        kind: attributes.get("Type").cloned(),
-                        unit: attributes.get("Unit").cloned().unwrap_or_default(),
-                        enum_id: attributes.get("EnumID").map(|id| number(id)).transpose()?,
+                        kind: value_kind,
+                        unit,
+                        enum_id: enum_id_attr.as_deref().map(number).transpose()?,
                     });
+                    return Ok(());
                 }
-                "Address"
-                    if parent_is_value
+                TagKind::Address
+                    if parent_kind == Some(TagKind::Value)
                         && item
                             .value
                             .as_ref()
                             .is_some_and(|value| value.depth == depth - 1) =>
                 {
+                    let mut base_attr: Option<String> = None;
+                    let mut offset_attr: Option<String> = None;
+                    scan_attributes(element, reader, |key, value| {
+                        match key {
+                            "Base" => base_attr = Some(value.to_owned()),
+                            "Offset" => offset_attr = Some(value.to_owned()),
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
                     if item.address.is_some() {
                         return Err("Duplicate TuneConfig scalar address".into());
                     }
                     item.address = Some((
-                        number(required(attributes, "Base")?)?,
-                        number(required(attributes, "Offset")?)?,
+                        number(&require_attr(base_attr, "Base")?)?,
+                        number(&require_attr(offset_attr, "Offset")?)?,
                     ));
+                    return Ok(());
                 }
-                "DefaultLocale"
-                    if parent_is_properties && item.properties_depth == Some(depth - 1) =>
+                TagKind::DefaultLocale
+                    if parent_kind == Some(TagKind::Properties)
+                        && item.properties_depth == Some(depth - 1) =>
                 {
+                    let mut display_unit = None;
+                    let mut display_dps: Option<String> = None;
+                    scan_attributes(element, reader, |key, value| {
+                        match key {
+                            "DisplayUnit" => display_unit = Some(value.trim().to_owned()),
+                            "DisplayDPS" => display_dps = Some(value.to_owned()),
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
                     if item.default_locale_seen {
                         return Err("Duplicate direct TuneConfig DefaultLocale".into());
                     }
                     item.default_locale_seen = true;
-                    item.display_unit = attributes
-                        .get("DisplayUnit")
-                        .map(|unit| unit.trim().to_owned());
-                    if let Some(decimals) = attributes.get("DisplayDPS") {
+                    item.display_unit = display_unit;
+                    if let Some(decimals) = display_dps {
                         let decimals: u8 = decimals
                             .parse()
                             .map_err(|_| "Invalid TuneConfig display decimals")?;
@@ -439,24 +598,31 @@ impl Parser {
                         }
                         item.decimals = Some(decimals);
                     }
+                    return Ok(());
                 }
                 _ => {}
             }
         }
-        Ok(())
+
+        // Still validate attribute syntax, count, UTF-8 and byte bounds on
+        // uninterpreted elements without allocating a map.
+        scan_attributes(element, reader, |_, _| Ok(()))
     }
 
-    fn path_is(&self, path: &[&str]) -> bool {
+    fn path_is(&self, path: &[TagKind]) -> bool {
         self.tags.len() == path.len()
             && self
                 .tags
                 .iter()
                 .zip(path)
-                .all(|(tag, expected)| tag == expected)
+                .all(|(tag, expected)| tag.kind == *expected)
     }
 
-    fn end(&mut self, name: &str) -> Result<(), String> {
-        if self.tags.last().map(String::as_str) != Some(name) {
+    fn end(&mut self, name: &[u8]) -> Result<(), String> {
+        let Some(last) = self.tags.last() else {
+            return Err("Mismatched TuneConfig closing element".into());
+        };
+        if &self.tag_bytes[last.start..last.start + last.len] != name {
             return Err("Mismatched TuneConfig closing element".into());
         }
         let depth = self.tags.len();
@@ -477,7 +643,8 @@ impl Parser {
         if let Some(item) = self.items.pop_if(|item| item.depth == depth) {
             self.add_channel(item)?;
         }
-        self.tags.pop();
+        let popped = self.tags.pop().unwrap();
+        self.tag_bytes.truncate(popped.start);
         if self.tags.is_empty() {
             self.root_closed = true;
         }
@@ -493,7 +660,7 @@ impl Parser {
             .ok_or("TuneConfig scalar address lacks Value metadata")?;
         // Resource selectors have addresses but no scalar type. They cannot
         // silently become channels: a logging request for one is unresolved.
-        if value.kind.is_none() && item.kind == "BuiltIn.IOResourceParameter" {
+        if value.kind.is_none() && item.is_io_resource_param {
             return Ok(());
         }
         let data_type = match value.kind.as_deref() {
@@ -624,21 +791,41 @@ fn locale_conversion(source: &str, display: &str) -> Option<(f64, f64)> {
         return Some((1., 0.));
     }
     Some(match (source, display) {
-        ("ratio", "%") => (100., 0.),
+        ("ratio", "%") | ("ratio/s", "%/s") | ("ratio/V", "%/V") => (100., 0.),
         ("ratio", "%Trim") => (100., -100.),
-        ("deg/s", "rpm") => (1. / 6., 0.),
+        ("ratio/Pa", "%/kPa")
+        | ("ratio/deg", "%/1000deg")
+        | ("ratio/(Pa.s)", "%/(kPa.s)")
+        | ("ratio/(Pa/s)", "%/(kPa/s)") => (100_000., 0.),
+        ("ratio/(m/s/s)", "%/G") => (100. * 9.80665, 0.),
+        ("ratio/(deg/s)", "%/100rpm") => (60_000., 0.),
+        ("ratio/(ratio.s)", "%/(%.s)") | ("ratio/(ratio/s)", "%/(%/s)") => (1., 0.),
+        ("deg/(deg/s)", "deg/1000rpm") => (6000., 0.),
+        ("deg/s", "rpm") | ("deg/s/s", "rpm/s") => (1. / 6., 0.),
         ("deg", "dBTDC" | "dADV") => (-1., 0.),
-        ("deg", "dRTD") => (1., 0.),
+        ("deg", "dRTD" | "dATDC") => (1., 0.),
+        ("rad", "deg") | ("rad/s", "deg/s") => (180. / std::f64::consts::PI, 0.),
+        ("rad/s", "rpm") => (30. / std::f64::consts::PI, 0.),
         ("Pa", "kPa" | "kPa a") | ("dPa", "dkPa" | "kPa g") => (0.001, 0.),
-        ("Pa", "bar" | "bar a") | ("dPa", "bar" | "bar g") => (1e-5, 0.),
+        ("Pa", "MPa") => (1e-6, 0.),
+        ("Pa", "bar" | "bar a") | ("dPa", "bar" | "bar g" | "dbar") => (1e-5, 0.),
         ("Pa", "psi" | "psi a") | ("dPa", "psi" | "psi g") => (1. / 6894.757293168, 0.),
         ("K", "C" | "degC" | "°C") => (1., -273.15),
         ("K", "F" | "degF" | "°F") => (1.8, -459.67),
         ("C" | "degC" | "°C", "F" | "degF" | "°F") => (1.8, 32.),
-        ("kg/s", "g/s") | ("m3", "l") | ("m", "mm") | ("s", "ms") | ("V", "mV") | ("A", "mA") => {
-            (1000., 0.)
-        }
-        ("kg", "mg") | ("s", "us" | "µs") => (1_000_000., 0.),
+        ("kg/s", "g/s")
+        | ("kg/mol", "g/mol")
+        | ("m3", "l")
+        | ("m3/s", "l/s")
+        | ("m", "mm")
+        | ("s", "ms")
+        | ("V", "mV")
+        | ("A", "mA") => (1000., 0.),
+        ("kg/s", "g/min") | ("m3/s", "l/min") => (60_000., 0.),
+        ("m3/s", "l/h" | "l/hr") => (3_600_000., 0.),
+        ("kg", "mg") | ("s", "us" | "µs") | ("m3", "ml") | ("m3/s", "ml/s") => (1_000_000., 0.),
+        ("m3/s", "ml/min") => (60_000_000., 0.),
+        ("m3", "ul" | "µl") => (1_000_000_000., 0.),
         ("m", "km") | ("Hz", "kHz") => (0.001, 0.),
         ("m", "ft") => (1. / 0.3048, 0.),
         ("m", "in") => (1. / 0.0254, 0.),
@@ -794,6 +981,58 @@ mod tests {
         assert_eq!(locale_conversion("K", "degC"), Some((1., -273.15)));
         assert_eq!(locale_conversion("Pa", "bar"), Some((1e-5, 0.)));
         assert_eq!(locale_conversion("s", "ms"), Some((1000., 0.)));
+    }
+
+    #[test]
+    fn extended_locale_conversions_are_physically_exact_and_fit_ld_units() {
+        let cases: &[(&str, &str, f64, f64)] = &[
+            ("m", "mm", 1.0, 1000.0),
+            ("m", "km", 1000.0, 1.0),
+            ("m", "in", 0.0254, 1.0),
+            ("m", "ft", 0.3048, 1.0),
+            ("mm", "in", 25.4, 1.0),
+            ("kg/s", "g/s", 1.0, 1000.0),
+            ("kg/s", "g/min", 1.0, 60_000.0),
+            ("m3", "l", 1.0, 1000.0),
+            ("m3", "ml", 1e-3, 1000.0),
+            ("m3", "ul", 1e-6, 1000.0),
+            ("m3/s", "l/min", 1e-3 / 60.0, 1.0),
+            ("m3/s", "l/h", 1e-3 / 3600.0, 1.0),
+            ("m3/s", "ml/min", 1e-6 / 60.0, 1.0),
+            ("rad/s", "rpm", std::f64::consts::TAU, 60.0),
+            ("rad/s", "deg/s", std::f64::consts::PI, 180.0),
+            ("rad", "deg", std::f64::consts::PI, 180.0),
+            ("deg/s", "rpm", 360.0, 60.0),
+            ("Nm", "lb-ft", 1.355_817_948_331_400_4, 1.0),
+            ("Nm", "ft-lb", 1.355_817_948_331_400_4, 1.0),
+            ("V", "mV", 1.0, 1000.0),
+            ("A", "mA", 1.0, 1000.0),
+            ("Hz", "kHz", 1000.0, 1.0),
+            ("Pa", "psi", 6_894.757_293_168, 1.0),
+            ("Pa", "MPa", 1_000_000.0, 1.0),
+            ("dPa", "bar g", 100_000.0, 1.0),
+            ("s", "us", 1e-6, 1.0),
+            ("s", "hour", 3600.0, 1.0),
+            ("m/s", "km/h", 1.0, 3.6),
+            ("m/s", "mph", 0.44704, 1.0),
+            ("m/s/s", "G", 9.80665, 1.0),
+            ("K", "F", 273.15, 32.0),
+            ("K", "degF", 373.15, 212.0),
+            ("C", "F", 100.0, 212.0),
+        ];
+        for &(physical, display, input, expected) in cases {
+            assert!(
+                display.len() <= 12,
+                "display unit {display:?} exceeds LD 12-byte limit"
+            );
+            let (scale, offset) = locale_conversion(physical, display)
+                .unwrap_or_else(|| panic!("missing conversion {physical} -> {display}"));
+            let actual = input * scale + offset;
+            assert!(
+                (actual - expected).abs() < 1e-9,
+                "{physical} -> {display}: {input} -> {actual} != {expected}"
+            );
+        }
     }
 
     #[test]

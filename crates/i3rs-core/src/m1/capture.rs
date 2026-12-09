@@ -10,7 +10,10 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -23,11 +26,14 @@ mod recovery;
 #[cfg(test)]
 #[path = "capture/recovery_tests.rs"]
 mod recovery_tests;
-use recovery::{RecoveringReader, RecoverySettings};
+use recovery::{CommittedRecord, RecoveringReader, RecoverySettings};
 
 pub const RAW_CAPTURE_FORMAT: &str = "i3rs.m1.raw-capture.v1";
 const LOG_INFO_SELECTOR: u32 = 0x0001_0062;
 const PERMISSIONS_SELECTOR: u32 = 0x0001_0040;
+const WRITER_QUEUE_CAPACITY: usize = 8;
+const MANIFEST_CHECKPOINT_RECORDS: usize = 64;
+const MANIFEST_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
 static DIRECTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
@@ -214,6 +220,7 @@ pub fn download_raw(
     let started = Instant::now();
     let mut directory = None;
     let mut manifest: Option<CaptureManifest> = None;
+    let mut writer: Option<RecordWriter> = None;
     let result = (|| -> Result<CaptureResult, CaptureErrorKind> {
         limits.validate()?;
         validate_systems(&mut systems)?;
@@ -255,8 +262,12 @@ pub fn download_raw(
         });
         let current = manifest.as_mut().unwrap();
         let parameters = client.parameters();
+        let recv_buf = client
+            .receive_buffer_bytes()
+            .map(|n| format!(", SO_RCVBUF {n} bytes"))
+            .unwrap_or_default();
         current.diagnostics.push(format!(
-            "XCP negotiated max CTO {}, max DTO {}, address granularity {} bytes, communication flags 0x{:02x}.",
+            "XCP negotiated max CTO {}, max DTO {}, address granularity {} bytes, communication flags 0x{:02x}{recv_buf}.",
             parameters.max_cto, parameters.max_dto, parameters.address_granularity.bytes(),
             parameters.communication_mode
         ));
@@ -267,7 +278,7 @@ pub fn download_raw(
             );
         }
         create_manifest(&child, current)?;
-        save_record(
+        save_record_sync(
             &child,
             current,
             "logging-info-before.mo",
@@ -276,7 +287,7 @@ pub fn download_raw(
             None,
         )?;
         if let Some(bytes) = &prepared.permissions_bytes {
-            save_record(
+            save_record_sync(
                 &child,
                 current,
                 "active-user-permissions.mo",
@@ -285,6 +296,8 @@ pub fn download_raw(
                 None,
             )?;
         }
+        update_manifest(&child, current, false)?;
+        let mut record_writer = RecordWriter::spawn(child.clone(), current.clone())?;
         let mut reader = RecoveringReader::new(
             client,
             budget,
@@ -311,24 +324,52 @@ pub fn download_raw(
                 bytes: reader.budget.used,
             };
             progress(position.clone());
-            check_cancelled(&cancellation)?;
-            let bytes = reader.read_record(
+            if let Err(error) = check_cancelled(&cancellation) {
+                writer = Some(record_writer);
+                return Err(error);
+            }
+            let read = reader.read_record(
                 extension,
                 0,
                 limits.max_config_bytes,
                 &position,
+                &mut record_writer,
                 &mut current.diagnostics,
                 &mut progress,
-            )?;
-            save_record(&child, current, name, &bytes, None, None)?;
-            reader.commit(extension, 0, name, &bytes);
-            reader.verify_fast_upload(
-                (extension, 0),
-                &bytes,
-                &position,
-                &mut current.diagnostics,
-                &mut progress,
-            )?;
+            );
+            let bytes = match read {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    writer = Some(record_writer);
+                    return Err(error);
+                }
+            };
+            let probe = reader
+                .needs_fast_upload_verification()
+                .then(|| bytes.clone());
+            if let Err(error) = record_writer.enqueue(SaveJob {
+                name: name.into(),
+                bytes,
+                system: None,
+                sector: None,
+                commit: Some((extension, 0)),
+            }) {
+                writer = Some(record_writer);
+                return Err(error);
+            }
+            if let Some(standard) = probe
+                && let Err(error) = reader.verify_fast_upload(
+                    (extension, 0),
+                    &standard,
+                    &position,
+                    &mut record_writer,
+                    &mut current.diagnostics,
+                    &mut progress,
+                )
+            {
+                writer = Some(record_writer);
+                return Err(error);
+            }
         }
         for plan in &plans {
             for sector in plan.sectors() {
@@ -341,42 +382,73 @@ pub fn download_raw(
                     bytes: reader.budget.used,
                 };
                 progress(position.clone());
-                check_cancelled(&cancellation)?;
-                let address = plan.address(sector)?;
-                let bytes = reader.read_record(
+                if let Err(error) = check_cancelled(&cancellation) {
+                    writer = Some(record_writer);
+                    return Err(error);
+                }
+                if record_writer.has_failed() {
+                    writer = Some(record_writer);
+                    return writer.take().unwrap().finish(current).and_then(|()| {
+                        Err(io::Error::other("capture writer stopped unexpectedly").into())
+                    });
+                }
+                let address = match plan.address(sector) {
+                    Ok(address) => address,
+                    Err(error) => {
+                        writer = Some(record_writer);
+                        return Err(error.into());
+                    }
+                };
+                let bytes = match reader.read_record(
                     address.extension,
                     address.address,
                     limits.max_sector_bytes,
                     &position,
+                    &mut record_writer,
                     &mut current.diagnostics,
                     &mut progress,
-                ).inspect_err(|error| {
-                    current.diagnostics.push(format!(
-                        "Reading logging system {}, sector {sector} (extension 0x{:02x}, selector 0x{:08x}) stopped after {completed}/{total_sectors} sectors: {error}",
-                        plan.system() + 1, address.extension, address.address,
-                    ));
-                })?;
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        current.diagnostics.push(format!(
+                            "Reading logging system {}, sector {sector} (extension 0x{:02x}, selector 0x{:08x}) stopped after {completed}/{total_sectors} sectors: {error}",
+                            plan.system() + 1, address.extension, address.address,
+                        ));
+                        writer = Some(record_writer);
+                        return Err(error);
+                    }
+                };
                 let name = format!("system-{:02}-sector-{sector:010}.mo", plan.system());
-                save_record(
-                    &child,
-                    current,
-                    &name,
-                    &bytes,
-                    Some(plan.system()),
-                    Some(sector),
-                )?;
-                reader.commit(address.extension, address.address, &name, &bytes);
+                let probe = reader
+                    .needs_fast_upload_verification()
+                    .then(|| bytes.clone());
+                if let Err(error) = record_writer.enqueue(SaveJob {
+                    name,
+                    bytes,
+                    system: Some(plan.system()),
+                    sector: Some(sector),
+                    commit: Some((address.extension, address.address)),
+                }) {
+                    writer = Some(record_writer);
+                    return Err(error);
+                }
                 completed += 1;
-                reader.verify_fast_upload(
-                    (address.extension, address.address),
-                    &bytes,
-                    &CaptureProgress {
-                        sectors_complete: completed,
-                        ..position
-                    },
-                    &mut current.diagnostics,
-                    &mut progress,
-                )?;
+                if let Some(standard) = probe
+                    && let Err(error) = reader.verify_fast_upload(
+                        (address.extension, address.address),
+                        &standard,
+                        &CaptureProgress {
+                            sectors_complete: completed,
+                            ..position
+                        },
+                        &mut record_writer,
+                        &mut current.diagnostics,
+                        &mut progress,
+                    )
+                {
+                    writer = Some(record_writer);
+                    return Err(error);
+                }
             }
         }
         let position = CaptureProgress {
@@ -388,16 +460,30 @@ pub fn download_raw(
             bytes: reader.budget.used,
         };
         progress(position.clone());
-        check_cancelled(&cancellation)?;
-        let final_bytes = reader.read_record(
+        if let Err(error) = check_cancelled(&cancellation) {
+            writer = Some(record_writer);
+            return Err(error);
+        }
+        let final_bytes = match reader.read_record(
             0x26,
             LOG_INFO_SELECTOR,
             limits.max_info_bytes,
             &position,
+            &mut record_writer,
             &mut current.diagnostics,
             &mut progress,
-        )?;
-        save_record(
+        ) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                writer = Some(record_writer);
+                return Err(error);
+            }
+        };
+        // Join the background writer before saving final info and checking
+        // boundaries so every sector file is written cleanly and any disk
+        // error surfaces before marking Complete.
+        record_writer.finish(current)?;
+        save_record_sync(
             &child,
             current,
             "logging-info-after.mo",
@@ -449,7 +535,7 @@ pub fn download_raw(
         }
         record_transfer_rate(current, started);
         current.state = CaptureState::Complete;
-        update_manifest(&child, current)?;
+        update_manifest(&child, current, true)?;
         progress(CaptureProgress {
             stage: CaptureStage::Finished,
             system: None,
@@ -468,6 +554,13 @@ pub fn download_raw(
         Err(kind) => {
             let mut manifest_diagnostic = None;
             if let (Some(path), Some(current)) = (&directory, &mut manifest) {
+                if let Some(pending) = writer.take()
+                    && let Err(write_error) = pending.finish(current)
+                {
+                    current.diagnostics.push(format!(
+                        "Capture writer error during cleanup: {write_error}"
+                    ));
+                }
                 if matches!(kind, CaptureErrorKind::SourceChanged(_)) {
                     current.state = CaptureState::Inconsistent;
                 }
@@ -482,7 +575,7 @@ pub fn download_raw(
                 {
                     record_transfer_rate(current, started);
                 }
-                if let Err(error) = update_manifest(path, current) {
+                if let Err(error) = update_manifest(path, current, true) {
                     manifest_diagnostic = Some(format!("Could not save failure state: {error}"));
                 }
             }
@@ -678,34 +771,51 @@ fn create_capture_directory(base: &Path) -> Result<PathBuf, CaptureErrorKind> {
         "could not create a unique capture directory".into(),
     ))
 }
+fn serialize_manifest(manifest: &CaptureManifest) -> Result<Vec<u8>, CaptureErrorKind> {
+    let mut bytes = serde_json::to_vec_pretty(manifest)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
 fn create_manifest(directory: &Path, manifest: &CaptureManifest) -> Result<(), CaptureErrorKind> {
+    let encoded = serialize_manifest(manifest)?;
+    let path = directory.join("manifest.json");
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(directory.join("manifest.json"))?;
-    serde_json::to_writer_pretty(&mut file, manifest)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
+        .open(&path)?;
+    if let Err(error) = file.write_all(&encoded).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err(error.into());
+    }
     Ok(())
 }
-fn update_manifest(directory: &Path, manifest: &CaptureManifest) -> Result<(), CaptureErrorKind> {
-    // Serialize into a fresh sibling first, preserving the previous readable
-    // incomplete manifest if serialization, syncing or renaming fails.
+
+fn update_manifest(
+    directory: &Path,
+    manifest: &CaptureManifest,
+    full_sync: bool,
+) -> Result<(), CaptureErrorKind> {
+    // Serialize in memory first so writing uses one syscall instead of
+    // thousands of unbuffered JSON tokens, then stage into a fresh sibling.
+    let encoded = serialize_manifest(manifest)?;
     let next = directory.join("manifest.next.json");
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&next)?;
-    let written = (|| -> Result<(), CaptureErrorKind> {
-        serde_json::to_writer_pretty(&mut file, manifest)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        Ok(())
-    })();
+    let written = file.write_all(&encoded).and_then(|_| {
+        if full_sync {
+            file.sync_all()
+        } else {
+            file.sync_data()
+        }
+    });
     drop(file);
     if let Err(error) = written {
         let _ = fs::remove_file(&next);
-        return Err(error);
+        return Err(error.into());
     }
     let current = directory.join("manifest.json");
     if let Err(error) = fs::rename(&next, current) {
@@ -714,9 +824,11 @@ fn update_manifest(directory: &Path, manifest: &CaptureManifest) -> Result<(), C
     }
     Ok(())
 }
-fn save_record(
+
+fn write_record_file(
     directory: &Path,
-    manifest: &mut CaptureManifest,
+    files: &mut Vec<CapturedFile>,
+    total_bytes: &mut u64,
     name: &str,
     bytes: &[u8],
     system: Option<u8>,
@@ -726,7 +838,7 @@ fn save_record(
         .write(true)
         .create_new(true)
         .open(directory.join(name))?;
-    manifest.files.push(CapturedFile {
+    files.push(CapturedFile {
         file_name: name.into(),
         expected_bytes: bytes.len() as u64,
         bytes: 0,
@@ -734,11 +846,11 @@ fn save_record(
         system,
         sector,
     });
-    let result = file.write_all(bytes).and_then(|_| file.sync_all());
-    let entry = manifest.files.last_mut().unwrap();
+    let result = file.write_all(bytes).and_then(|_| file.sync_data());
+    let entry = files.last_mut().unwrap();
     entry.bytes = file.metadata()?.len();
     entry.complete = result.is_ok() && entry.bytes == entry.expected_bytes;
-    manifest.total_bytes += entry.bytes;
+    *total_bytes += entry.bytes;
     result?;
     if !entry.complete {
         return Err(io::Error::other(format!(
@@ -747,7 +859,205 @@ fn save_record(
         ))
         .into());
     }
-    update_manifest(directory, manifest)
+    Ok(())
+}
+
+fn save_record_sync(
+    directory: &Path,
+    manifest: &mut CaptureManifest,
+    name: &str,
+    bytes: &[u8],
+    system: Option<u8>,
+    sector: Option<u32>,
+) -> Result<(), CaptureErrorKind> {
+    write_record_file(
+        directory,
+        &mut manifest.files,
+        &mut manifest.total_bytes,
+        name,
+        bytes,
+        system,
+        sector,
+    )
+}
+
+struct SaveJob {
+    name: String,
+    bytes: Vec<u8>,
+    system: Option<u8>,
+    sector: Option<u32>,
+    commit: Option<(u8, u32)>,
+}
+
+enum WriterCommand {
+    Save(SaveJob),
+    Flush(mpsc::SyncSender<Result<Vec<CommittedRecord>, CaptureErrorKind>>),
+}
+
+struct WriterState {
+    files: Vec<CapturedFile>,
+    total_bytes: u64,
+    error: Option<CaptureErrorKind>,
+}
+
+/// Bounded background writer that overlaps `.mo` persistence, SHA-256 hashing,
+/// and periodic buffered manifest checkpoints with XCP network acquisition.
+pub(super) struct RecordWriter {
+    tx: Option<mpsc::SyncSender<WriterCommand>>,
+    failed: Arc<AtomicBool>,
+    handle: Option<JoinHandle<WriterState>>,
+}
+
+impl RecordWriter {
+    fn spawn(
+        directory: PathBuf,
+        mut checkpoint_manifest: CaptureManifest,
+    ) -> Result<Self, CaptureErrorKind> {
+        let (tx, rx) = mpsc::sync_channel::<WriterCommand>(WRITER_QUEUE_CAPACITY);
+        let failed = Arc::new(AtomicBool::new(false));
+        let worker_failed = failed.clone();
+        let handle = thread::Builder::new()
+            .name("i3rs-m1-writer".into())
+            .spawn(move || {
+                let mut files = Vec::new();
+                let mut total_bytes = 0u64;
+                let mut pending_commits = Vec::new();
+                let mut error: Option<CaptureErrorKind> = None;
+                let mut since_checkpoint = 0usize;
+                let mut last_checkpoint = Instant::now();
+                let mut stopped = false;
+
+                while let Ok(command) = rx.recv() {
+                    match command {
+                        WriterCommand::Save(job) => {
+                            if stopped {
+                                continue;
+                            }
+                            match write_record_file(
+                                &directory,
+                                &mut files,
+                                &mut total_bytes,
+                                &job.name,
+                                &job.bytes,
+                                job.system,
+                                job.sector,
+                            ) {
+                                Ok(()) => {
+                                    if let Some((extension, address)) = job.commit {
+                                        pending_commits.push(CommittedRecord::from_bytes(
+                                            extension, address, job.name, &job.bytes,
+                                        ));
+                                    }
+                                    since_checkpoint += 1;
+                                    if since_checkpoint >= MANIFEST_CHECKPOINT_RECORDS
+                                        || last_checkpoint.elapsed() >= MANIFEST_CHECKPOINT_INTERVAL
+                                    {
+                                        let start_idx = files.len() - since_checkpoint;
+                                        for entry in &files[start_idx..] {
+                                            checkpoint_manifest.total_bytes += entry.bytes;
+                                            checkpoint_manifest.files.push(entry.clone());
+                                        }
+                                        if let Err(err) =
+                                            update_manifest(&directory, &checkpoint_manifest, false)
+                                        {
+                                            error = Some(err);
+                                            stopped = true;
+                                            worker_failed.store(true, Ordering::Release);
+                                        }
+                                        since_checkpoint = 0;
+                                        last_checkpoint = Instant::now();
+                                    }
+                                }
+                                Err(err) => {
+                                    error = Some(err);
+                                    stopped = true;
+                                    worker_failed.store(true, Ordering::Release);
+                                }
+                            }
+                        }
+                        WriterCommand::Flush(reply) => {
+                            if let Some(err) = error.take() {
+                                let _ = reply.send(Err(err));
+                            } else if stopped {
+                                let _ = reply
+                                    .send(Err(
+                                        io::Error::other("capture writer failed earlier").into()
+                                    ));
+                            } else {
+                                let _ = reply.send(Ok(std::mem::take(&mut pending_commits)));
+                            }
+                        }
+                    }
+                }
+                WriterState {
+                    files,
+                    total_bytes,
+                    error,
+                }
+            })?;
+        Ok(Self {
+            tx: Some(tx),
+            failed,
+            handle: Some(handle),
+        })
+    }
+
+    fn has_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    fn enqueue(&mut self, job: SaveJob) -> Result<(), CaptureErrorKind> {
+        if self.has_failed() {
+            let _ = self.flush()?;
+            return Err(io::Error::other("capture writer failed").into());
+        }
+        let Some(tx) = &self.tx else {
+            return Err(io::Error::other("capture writer is closed").into());
+        };
+        if tx.send(WriterCommand::Save(job)).is_err() {
+            return Err(io::Error::other("capture writer stopped unexpectedly").into());
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<Vec<CommittedRecord>, CaptureErrorKind> {
+        let Some(tx) = &self.tx else {
+            return Ok(Vec::new());
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if tx.send(WriterCommand::Flush(reply_tx)).is_err() {
+            return Err(io::Error::other("capture writer stopped unexpectedly").into());
+        }
+        match reply_rx.recv() {
+            Ok(result) => result,
+            Err(_) => Err(io::Error::other("capture writer dropped flush reply").into()),
+        }
+    }
+
+    fn finish(mut self, manifest: &mut CaptureManifest) -> Result<(), CaptureErrorKind> {
+        self.tx.take();
+        let Some(handle) = self.handle.take() else {
+            return Ok(());
+        };
+        let state = handle
+            .join()
+            .map_err(|_| io::Error::other("capture writer thread panicked"))?;
+        manifest.files.extend(state.files);
+        manifest.total_bytes += state.total_bytes;
+        if let Some(error) = state.error {
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RecordWriter {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[derive(Debug)]

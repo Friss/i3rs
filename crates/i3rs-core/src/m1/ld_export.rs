@@ -72,38 +72,17 @@ pub fn encode_segment(
     if source_count == 0 {
         return Err("LD segment has no timestamped samples".into());
     }
-    // Preflight the complete serialized size before allocating output grids.
-    // Legacy enum tables precede channel metadata so enum scanning never walks
-    // through channel base structs.
-    let mut size = HEADER_SIZE;
-    let mut enum_encodings = Vec::new();
-    enum_encodings
-        .try_reserve_exact(segment.channels.len())
-        .map_err(|_| "Could not allocate LD enum layout")?;
-    for channel in &segment.channels {
-        let encoding = enum_encoding(&channel.enum_labels)?;
-        if let EnumEncoding::Legacy(length) = encoding {
-            grow(&mut size, length, max_output_bytes)?;
-        }
-        enum_encodings.push(encoding);
-    }
-    let meta_padding = (4 - size % 4) % 4;
-    grow(&mut size, meta_padding, max_output_bytes)?;
-    grow(
-        &mut size,
-        segment
-            .channels
-            .len()
-            .checked_mul(CHANNEL_BASE_SIZE)
-            .ok_or("LD metadata size overflow")?,
-        max_output_bytes,
-    )?;
+    // Compute per-channel output grid counts before allocating the final buffer.
     let mut counts = Vec::new();
     counts
         .try_reserve_exact(segment.channels.len())
         .map_err(|_| "Could not allocate LD grid layout")?;
+    let mut specs = Vec::new();
+    specs
+        .try_reserve_exact(segment.channels.len())
+        .map_err(|_| "Could not allocate LD channel layout")?;
     let mut sample_count = 0usize;
-    for (channel, encoding) in segment.channels.iter().zip(enum_encodings) {
+    for channel in &segment.channels {
         let scaled = duration * channel.frequency_hz;
         if !scaled.is_finite() || scaled >= MAX_SAMPLES as f64 {
             return Err("LD output grid exceeds 20 million samples".into());
@@ -114,60 +93,64 @@ pub fn encode_segment(
             .filter(|count| *count <= MAX_SAMPLES)
             .ok_or("LD output exceeds 20 million samples")?;
         counts.push(count);
-        let extra = match encoding {
-            EnumEncoding::None => 0,
-            EnumEncoding::Legacy(_) => 10,
-            EnumEncoding::Private(length) => 8 + length,
-        };
-        grow(
-            &mut size,
-            6 + 8 + 8 + channel.name.len() + 1 + extra,
-            max_output_bytes,
-        )?;
+        specs.push(ChannelSpec {
+            name: &channel.name,
+            unit: &channel.unit,
+            frequency_hz: channel.frequency_hz,
+            sample_count: count,
+            enum_labels: &channel.enum_labels,
+            display_decimals: channel.display_decimals,
+        });
     }
-    let padding = (8 - size % 8) % 8;
-    grow(&mut size, padding, max_output_bytes)?;
-    grow(
-        &mut size,
-        sample_count
-            .checked_mul(8)
-            .ok_or("LD sample size overflow")?,
-        max_output_bytes,
-    )?;
-    let mut channels = Vec::new();
-    channels
-        .try_reserve_exact(segment.channels.len())
-        .map_err(|_| "Could not allocate LD output channels")?;
+    let (mut bytes, data_offsets) = allocate_and_write_header(&specs, session, max_output_bytes)?;
     let gps_pair = gps_coordinate_pair(&segment.channels);
-    for (channel_index, (channel, count)) in segment.channels.iter().zip(counts).enumerate() {
+    for (channel_index, ((channel, count), data_offset)) in segment
+        .channels
+        .iter()
+        .zip(counts)
+        .zip(data_offsets)
+        .enumerate()
+    {
         let gps_peer = gps_pair.and_then(|(lat, lon)| match channel_index {
             i if i == lat => Some(segment.channels[lon].samples.as_slice()),
             i if i == lon => Some(segment.channels[lat].samples.as_slice()),
             _ => None,
         });
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(count)
-            .map_err(|_| "Could not allocate bounded LD output grid")?;
-        let mut cursor = 0;
-        for index in 0..count {
-            values.push(resampled_value(
-                channel,
-                index as f64 / channel.frequency_hz,
-                &mut cursor,
-                gps_peer,
-            ));
-        }
-        channels.push(OutputChannel {
-            name: channel.name.clone(),
-            unit: channel.unit.clone(),
-            frequency_hz: channel.frequency_hz,
-            values,
-            enum_labels: (*channel.enum_labels).clone(),
-            display_decimals: channel.display_decimals,
-        });
+        let mode = ResampleMode::for_channel(channel, gps_peer);
+        let out = &mut bytes[data_offset..data_offset + count * 8];
+        resample_channel_into(channel, mode, out);
     }
-    encode_channels(&channels, session, max_output_bytes)
+    Ok(bytes)
+}
+
+#[derive(Clone, Copy)]
+enum ResampleMode<'a> {
+    State,
+    GpsCoordinate(&'a [TimestampedSample]),
+    LapTimeRunning,
+    GpsTrueCourse,
+    Continuous,
+}
+
+impl<'a> ResampleMode<'a> {
+    fn for_channel(channel: &TelemetryChannel, gps_peer: Option<&'a [TimestampedSample]>) -> Self {
+        let state = matches!(
+            channel.data_type,
+            ValueType::Enum | ValueType::I32 | ValueType::U32
+        ) || !channel.enum_labels.is_empty()
+            || crate::is_state_channel(&channel.name);
+        if state {
+            Self::State
+        } else if let Some(peer) = gps_peer {
+            Self::GpsCoordinate(peer)
+        } else if channel.name == "Lap Time Running" {
+            Self::LapTimeRunning
+        } else if channel.name == "GPS True Course" {
+            Self::GpsTrueCourse
+        } else {
+            Self::Continuous
+        }
+    }
 }
 
 fn gps_coordinate_pair(channels: &[TelemetryChannel]) -> Option<(usize, usize)> {
@@ -191,21 +174,24 @@ fn gps_coordinate_pair(channels: &[TelemetryChannel]) -> Option<(usize, usize)> 
     .then_some((lat, lon))
 }
 
+#[inline]
 fn sanitize_finite(value: f64) -> f64 {
     if value.is_finite() { value } else { f64::NAN }
 }
 
+#[inline]
 fn time_tolerance(a: f64, b: f64) -> f64 {
     f64::EPSILON * 16. * a.abs().max(b.abs()).max(1.)
 }
 
-fn resampled_value(
-    channel: &TelemetryChannel,
+#[inline]
+fn resampled_value_with_mode(
+    samples: &[TimestampedSample],
+    max_gap: f64,
+    mode: ResampleMode<'_>,
     time: f64,
     cursor: &mut usize,
-    gps_peer: Option<&[TimestampedSample]>,
 ) -> f64 {
-    let samples = &channel.samples;
     while *cursor < samples.len()
         && samples[*cursor].time_seconds
             < time - time_tolerance(time, samples[*cursor].time_seconds)
@@ -220,14 +206,7 @@ fn resampled_value(
     let Some(left) = cursor.checked_sub(1).and_then(|index| samples.get(index)) else {
         return f64::NAN;
     };
-    let period = 1. / channel.frequency_hz;
-    let max_gap = 1.5 * period;
-    let state = matches!(
-        channel.data_type,
-        ValueType::Enum | ValueType::I32 | ValueType::U32
-    ) || !channel.enum_labels.is_empty()
-        || crate::is_state_channel(&channel.name);
-    if state {
+    if matches!(mode, ResampleMode::State) {
         let age = time - left.time_seconds;
         return if age >= 0. && age <= max_gap + time_tolerance(age, max_gap) {
             sanitize_finite(left.value)
@@ -245,25 +224,97 @@ fn resampled_value(
     {
         return f64::NAN;
     }
-    if let Some(peer) = gps_peer {
-        let left_no_fix = left.value == 0. && peer[*cursor - 1].value == 0.;
-        let right_no_fix = right.value == 0. && peer[*cursor].value == 0.;
-        if left_no_fix != right_no_fix {
-            return left.value;
+    match mode {
+        ResampleMode::State => unreachable!(),
+        ResampleMode::GpsCoordinate(peer) => {
+            let left_no_fix = left.value == 0. && peer[*cursor - 1].value == 0.;
+            let right_no_fix = right.value == 0. && peer[*cursor].value == 0.;
+            if left_no_fix != right_no_fix {
+                return left.value;
+            }
+            let weight = (time - left.time_seconds) / gap;
+            left.value * (1. - weight) + right.value * weight
+        }
+        ResampleMode::LapTimeRunning => {
+            // Hold previous sample across Lap Time Running sawtooth resets so lap
+            // detection never sees a fabricated mid-lap drop.
+            if right.value + 1.0 < left.value {
+                return left.value;
+            }
+            let weight = (time - left.time_seconds) / gap;
+            left.value * (1. - weight) + right.value * weight
+        }
+        ResampleMode::GpsTrueCourse => {
+            let weight = (time - left.time_seconds) / gap;
+            // Interpolate circular headings across the 360/0 degree wrap.
+            if (right.value - left.value).abs() > 180.0 {
+                let delta = (right.value - left.value + 540.0).rem_euclid(360.0) - 180.0;
+                return (left.value + delta * weight).rem_euclid(360.0);
+            }
+            left.value * (1. - weight) + right.value * weight
+        }
+        ResampleMode::Continuous => {
+            let weight = (time - left.time_seconds) / gap;
+            left.value * (1. - weight) + right.value * weight
         }
     }
-    // Hold previous sample across Lap Time Running sawtooth resets so lap
-    // detection never sees a fabricated mid-lap drop.
-    if channel.name == "Lap Time Running" && right.value + 1.0 < left.value {
-        return left.value;
+}
+
+fn resample_channel_into(channel: &TelemetryChannel, mode: ResampleMode<'_>, out: &mut [u8]) {
+    let samples = &channel.samples;
+    let frequency_hz = channel.frequency_hz;
+    let max_gap = 1.5 * (1. / frequency_hz);
+    let mut cursor = 0usize;
+    match mode {
+        ResampleMode::Continuous => {
+            for (index, slot) in out.chunks_exact_mut(8).enumerate() {
+                let value = resampled_value_with_mode(
+                    samples,
+                    max_gap,
+                    ResampleMode::Continuous,
+                    index as f64 / frequency_hz,
+                    &mut cursor,
+                );
+                slot.copy_from_slice(&sanitize_finite(value).to_le_bytes());
+            }
+        }
+        ResampleMode::State => {
+            for (index, slot) in out.chunks_exact_mut(8).enumerate() {
+                let value = resampled_value_with_mode(
+                    samples,
+                    max_gap,
+                    ResampleMode::State,
+                    index as f64 / frequency_hz,
+                    &mut cursor,
+                );
+                slot.copy_from_slice(&sanitize_finite(value).to_le_bytes());
+            }
+        }
+        other => {
+            for (index, slot) in out.chunks_exact_mut(8).enumerate() {
+                let value = resampled_value_with_mode(
+                    samples,
+                    max_gap,
+                    other,
+                    index as f64 / frequency_hz,
+                    &mut cursor,
+                );
+                slot.copy_from_slice(&sanitize_finite(value).to_le_bytes());
+            }
+        }
     }
-    let weight = (time - left.time_seconds) / gap;
-    // Interpolate circular headings across the 360/0 degree wrap.
-    if channel.name == "GPS True Course" && (right.value - left.value).abs() > 180.0 {
-        let delta = (right.value - left.value + 540.0).rem_euclid(360.0) - 180.0;
-        return (left.value + delta * weight).rem_euclid(360.0);
-    }
-    left.value * (1. - weight) + right.value * weight
+}
+
+#[cfg(test)]
+fn resampled_value(
+    channel: &TelemetryChannel,
+    time: f64,
+    cursor: &mut usize,
+    gps_peer: Option<&[TimestampedSample]>,
+) -> f64 {
+    let mode = ResampleMode::for_channel(channel, gps_peer);
+    let max_gap = 1.5 * (1. / channel.frequency_hz);
+    resampled_value_with_mode(&channel.samples, max_gap, mode, time, cursor)
 }
 
 /// Encode supplied grids as little-endian f64 samples in engineering units.
@@ -279,19 +330,57 @@ pub fn encode_channels(
     if channels.is_empty() || channels.len() > usize::from(u16::MAX) {
         return Err("LD output requires one to 65535 channels".into());
     }
-    let mut size = HEADER_SIZE;
-    let mut layouts = Vec::new();
-    layouts
+    let mut specs = Vec::new();
+    specs
         .try_reserve_exact(channels.len())
-        .map_err(|_| "Could not allocate LD metadata layout")?;
+        .map_err(|_| "Could not allocate LD channel layout")?;
     let mut samples = 0usize;
-    for (index, channel) in channels.iter().enumerate() {
+    for channel in channels {
         validate_channel(channel)?;
         samples = samples
             .checked_add(channel.values.len())
             .filter(|count| *count <= MAX_SAMPLES)
             .ok_or("LD output exceeds 20 million samples")?;
-        let enum_encoding = enum_encoding(&channel.enum_labels)?;
+        specs.push(ChannelSpec {
+            name: &channel.name,
+            unit: &channel.unit,
+            frequency_hz: channel.frequency_hz,
+            sample_count: channel.values.len(),
+            enum_labels: &channel.enum_labels,
+            display_decimals: channel.display_decimals,
+        });
+    }
+    let (mut bytes, data_offsets) = allocate_and_write_header(&specs, session, max_output_bytes)?;
+    for (channel, data_offset) in channels.iter().zip(data_offsets) {
+        let out = &mut bytes[data_offset..data_offset + channel.values.len() * 8];
+        for (value, slot) in channel.values.iter().zip(out.chunks_exact_mut(8)) {
+            slot.copy_from_slice(&sanitize_finite(*value).to_le_bytes());
+        }
+    }
+    Ok(bytes)
+}
+
+struct ChannelSpec<'a> {
+    name: &'a str,
+    unit: &'a str,
+    frequency_hz: f64,
+    sample_count: usize,
+    enum_labels: &'a BTreeMap<i32, String>,
+    display_decimals: u8,
+}
+
+fn allocate_and_write_header(
+    specs: &[ChannelSpec<'_>],
+    session: &Session,
+    max_output_bytes: usize,
+) -> Result<(Vec<u8>, Vec<usize>), String> {
+    let mut size = HEADER_SIZE;
+    let mut layouts = Vec::new();
+    layouts
+        .try_reserve_exact(specs.len())
+        .map_err(|_| "Could not allocate LD metadata layout")?;
+    for (index, channel) in specs.iter().enumerate() {
+        let enum_encoding = enum_encoding(channel.enum_labels)?;
         let enumeration = if let EnumEncoding::Legacy(table_len) = enum_encoding {
             let table_offset = size;
             grow(&mut size, table_len, max_output_bytes)?;
@@ -313,13 +402,13 @@ pub fn encode_channels(
     let first_meta = size;
     grow(
         &mut size,
-        channels
+        specs
             .len()
             .checked_mul(CHANNEL_BASE_SIZE)
             .ok_or("LD metadata size overflow")?,
         max_output_bytes,
     )?;
-    for (index, (channel, layout)) in channels.iter().zip(&mut layouts).enumerate() {
+    for (index, (channel, layout)) in specs.iter().zip(&mut layouts).enumerate() {
         layout.base = first_meta + index * CHANNEL_BASE_SIZE;
         layout.extension = size;
         grow(&mut size, 6, max_output_bytes)?;
@@ -341,13 +430,17 @@ pub fn encode_channels(
     let padding = (8 - size % 8) % 8;
     grow(&mut size, padding, max_output_bytes)?;
     let first_data = size;
-    for (channel, layout) in channels.iter().zip(&mut layouts) {
+    let mut data_offsets = Vec::new();
+    data_offsets
+        .try_reserve_exact(specs.len())
+        .map_err(|_| "Could not allocate LD data offsets")?;
+    for (channel, layout) in specs.iter().zip(&mut layouts) {
         layout.data = size;
+        data_offsets.push(size);
         grow(
             &mut size,
             channel
-                .values
-                .len()
+                .sample_count
                 .checked_mul(8)
                 .ok_or("LD sample size overflow")?,
             max_output_bytes,
@@ -365,11 +458,11 @@ pub fn encode_channels(
     put_u32(&mut bytes, 0x46, session.device_serial);
     fixed_text(&mut bytes, 0x4a, 8, &session.device_type);
     put_u16(&mut bytes, 0x52, session.device_version);
-    put_u32(&mut bytes, 0x56, channels.len() as u32);
+    put_u32(&mut bytes, 0x56, specs.len() as u32);
     for (offset, width, text) in session_strings(session) {
         fixed_text(&mut bytes, offset, width, text);
     }
-    for (index, (channel, layout)) in channels.iter().zip(&layouts).enumerate() {
+    for (index, (channel, layout)) in specs.iter().zip(&layouts).enumerate() {
         let base = layout.base;
         put_u32(
             &mut bytes,
@@ -386,7 +479,7 @@ pub fn encode_channels(
             layouts.get(index + 1).map_or(0, |next| next.base as u32),
         );
         put_u32(&mut bytes, base + 8, layout.data as u32);
-        put_u32(&mut bytes, base + 12, channel.values.len() as u32);
+        put_u32(&mut bytes, base + 12, channel.sample_count as u32);
         put_u16(&mut bytes, base + 16, (index + 1) as u16);
         for (offset, value) in [
             (18, 8),
@@ -406,7 +499,7 @@ pub fn encode_channels(
             prefix_len -= 1;
         }
         fixed_text(&mut bytes, base + 32, 32, &channel.name[..prefix_len]);
-        fixed_text(&mut bytes, base + 72, 12, &channel.unit);
+        fixed_text(&mut bytes, base + 72, 12, channel.unit);
         bytes[base + 100] = channel.display_decimals;
         bytes[base + 101] = 3;
         put_u32(&mut bytes, base + 120, layout.extension as u32);
@@ -422,24 +515,20 @@ pub fn encode_channels(
         put_u32(&mut bytes, at, 4);
         put_u16(&mut bytes, at + 6, (channel.name.len() + 1) as u16);
         at += 8;
-        fixed_text(&mut bytes, at, channel.name.len() + 1, &channel.name);
+        fixed_text(&mut bytes, at, channel.name.len() + 1, channel.name);
         at += channel.name.len() + 1;
         if let Some((table, id)) = layout.enumeration {
             put_u32(&mut bytes, at, 5);
             put_u16(&mut bytes, at + 6, 2);
             put_u16(&mut bytes, at + 8, id);
-            write_enum(&mut bytes, table, id, &channel.enum_labels);
+            write_enum(&mut bytes, table, id, channel.enum_labels);
         } else if let EnumEncoding::Private(length) = layout.enum_encoding {
             put_u32(&mut bytes, at, SIGNED_ENUM_ATTRIBUTE_KIND);
             put_u16(&mut bytes, at + 6, length as u16);
-            write_private_enum(&mut bytes, at + 8, &channel.enum_labels);
-        }
-        for (sample_index, value) in channel.values.iter().enumerate() {
-            let at = layout.data + sample_index * 8;
-            bytes[at..at + 8].copy_from_slice(&sanitize_finite(*value).to_le_bytes());
+            write_private_enum(&mut bytes, at + 8, channel.enum_labels);
         }
     }
-    Ok(bytes)
+    Ok((bytes, data_offsets))
 }
 
 struct ChannelLayout {

@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::Context;
 use i3rs_core::m1::{
@@ -13,7 +13,7 @@ use i3rs_core::m1::{
     },
     conversion::{
         ConversionError, ConversionLimits, ConversionProgress, ConversionResult, ConversionStage,
-        ConversionState, convert_capture_directory, convert_image_file,
+        ConversionState, convert_capture_directory, convert_image_file, recover_capture_directory,
     },
     discovery::{DiscoveryReport, discover},
     transport::CancellationToken,
@@ -21,6 +21,14 @@ use i3rs_core::m1::{
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConversionMode {
+    Image,
+    RawBundle,
+    PartialRawBundle,
+}
 
 enum Finished {
     Scan(Result<DiscoveryReport, String>),
@@ -74,9 +82,11 @@ pub struct M1DownloadUi {
     selected: [bool; 8],
     destination: Option<PathBuf>,
     job: Option<Job>,
+    download_started: Option<Instant>,
     progress: Option<CaptureProgress>,
     status: String,
     result_directory: Option<PathBuf>,
+    recoverable_bundle: Option<PathBuf>,
     conversion_progress: Option<ConversionProgress>,
     recordings: Vec<PathBuf>,
     pending_open: Option<PathBuf>,
@@ -257,7 +267,7 @@ impl M1DownloadUi {
                     .add_filter("M1 logged data image", &["m1dli"])
                     .pick_file()
             {
-                self.start_conversion(source, false, ui.ctx());
+                self.start_conversion(source, ConversionMode::Image, ui.ctx());
             }
             if ui
                 .add_enabled(ready, egui::Button::new("Convert raw bundle…"))
@@ -266,7 +276,16 @@ impl M1DownloadUi {
                     .set_title("Choose a complete i3rs M1 raw bundle")
                     .pick_folder()
             {
-                self.start_conversion(source, true, ui.ctx());
+                self.start_conversion(source, ConversionMode::RawBundle, ui.ctx());
+            }
+            if ui
+                .add_enabled(ready, egui::Button::new("Recover partial bundle…"))
+                .clicked()
+                && let Some(source) = rfd::FileDialog::new()
+                    .set_title("Choose an interrupted or boundary-changed i3rs M1 raw bundle")
+                    .pick_folder()
+            {
+                self.start_conversion(source, ConversionMode::PartialRawBundle, ui.ctx());
             }
         });
         if let Some(job) = &self.job {
@@ -297,9 +316,22 @@ impl M1DownloadUi {
                 CaptureStage::Finished => "Raw acquisition finished",
             };
             ui.label(stage);
+            if progress.sectors_total > 0 {
+                let fraction = (progress.sectors_complete as f32 / progress.sectors_total as f32)
+                    .clamp(0.0, 1.0);
+                ui.add(egui::ProgressBar::new(fraction).show_percentage());
+            }
+            let rate = self
+                .download_started
+                .map(|started| format_rate(progress.bytes, started.elapsed()))
+                .filter(|rate| !rate.is_empty())
+                .map(|rate| format!(" · {rate}"))
+                .unwrap_or_default();
             ui.label(format!(
-                "{} / {} sectors · {} bytes",
-                progress.sectors_complete, progress.sectors_total, progress.bytes
+                "{} / {} sectors · {}{rate}",
+                progress.sectors_complete,
+                progress.sectors_total,
+                format_bytes(progress.bytes),
             ));
             if let Some(system) = progress.system {
                 let sector = progress
@@ -311,16 +343,25 @@ impl M1DownloadUi {
         }
         if let Some(progress) = &self.conversion_progress {
             ui.label(format!(
-                "{} · {} / {} recordings · {} bytes",
+                "{} · {} / {} recordings · {}",
                 conversion_stage_label(progress.stage),
                 progress.files_complete,
                 progress.files_total,
-                progress.bytes_written
+                format_bytes(progress.bytes_written),
             ));
         }
         if !self.status.is_empty() {
             ui.separator();
             ui.label(&self.status);
+        }
+        if let Some(bundle) = self.recoverable_bundle.clone() {
+            let ready = !busy && self.destination.is_some();
+            if ui
+                .add_enabled(ready, egui::Button::new("Recover partial recordings"))
+                .clicked()
+            {
+                self.start_conversion(bundle, ConversionMode::PartialRawBundle, ui.ctx());
+            }
         }
         if let Some(directory) = &self.result_directory {
             ui.label(format!("Output folder: {}", directory.display()));
@@ -453,6 +494,7 @@ impl M1DownloadUi {
 
     fn start_scan(&mut self, ctx: &Context) {
         self.discovery = None;
+        self.download_started = None;
         self.start_job(
             "Scanning for candidate devices…",
             ctx,
@@ -467,6 +509,7 @@ impl M1DownloadUi {
 
     fn start_inspect(&mut self, endpoint: SocketAddr, ctx: &Context) {
         self.invalidate_inspection();
+        self.download_started = None;
         self.start_job("Inspecting device…", ctx, move |cancellation, _, _| {
             Finished::Inspect(
                 endpoint,
@@ -482,10 +525,12 @@ impl M1DownloadUi {
 
     fn start_download(&mut self, snapshot: DownloadSnapshot, ctx: &Context) {
         self.result_directory = None;
+        self.download_started = Some(Instant::now());
         self.start_job(
             "Downloading raw ECU records…",
             ctx,
             move |cancellation, tx, ctx| {
+                let mut last_capture_emit: Option<(CaptureStage, Instant)> = None;
                 let result = download_raw(
                     snapshot.endpoint,
                     snapshot.systems,
@@ -494,7 +539,15 @@ impl M1DownloadUi {
                     COMMAND_TIMEOUT,
                     cancellation.clone(),
                     |progress| {
-                        if tx.try_send(JobEvent::Progress(progress)).is_ok() {
+                        let now = Instant::now();
+                        let stage = progress.stage;
+                        let should_emit = last_capture_emit.is_none_or(|(prev_stage, time)| {
+                            prev_stage != stage
+                                || progress.sectors_complete == progress.sectors_total
+                                || now.saturating_duration_since(time) >= PROGRESS_EMIT_INTERVAL
+                        });
+                        if should_emit && tx.try_send(JobEvent::Progress(progress)).is_ok() {
+                            last_capture_emit = Some((stage, now));
                             ctx.request_repaint();
                         }
                     },
@@ -502,13 +555,26 @@ impl M1DownloadUi {
                 match result {
                     Err(error) => Finished::DownloadFailed(error),
                     Ok(raw) => {
+                        let mut last_conv_emit: Option<(ConversionStage, Instant)> = None;
                         let converted = convert_capture_directory(
                             &raw.directory,
                             &snapshot.destination,
                             &ConversionLimits::default(),
                             cancellation,
                             |progress| {
-                                if tx.try_send(JobEvent::Converting(progress)).is_ok() {
+                                let now = Instant::now();
+                                let stage = progress.stage;
+                                let should_emit =
+                                    last_conv_emit.is_none_or(|(prev_stage, time)| {
+                                        prev_stage != stage
+                                            || progress.files_complete == progress.files_total
+                                            || now.saturating_duration_since(time)
+                                                >= PROGRESS_EMIT_INTERVAL
+                                    });
+                                if should_emit
+                                    && tx.try_send(JobEvent::Converting(progress)).is_ok()
+                                {
+                                    last_conv_emit = Some((stage, now));
                                     ctx.request_repaint();
                                 }
                             },
@@ -524,43 +590,63 @@ impl M1DownloadUi {
         );
     }
 
-    fn start_conversion(&mut self, source: PathBuf, bundle: bool, ctx: &Context) {
+    fn start_conversion(&mut self, source: PathBuf, mode: ConversionMode, ctx: &Context) {
         let Some(destination) = self.destination.clone() else {
             return;
         };
-        self.start_job(
-            "Converting M1 logs…",
-            ctx,
-            move |cancellation, tx, ctx| {
-                let progress = |progress| {
-                    if tx.try_send(JobEvent::Converting(progress)).is_ok() {
-                        ctx.request_repaint();
-                    }
-                };
-                let result = if bundle {
-                    convert_capture_directory(
-                        &source,
-                        &destination,
-                        &ConversionLimits::default(),
-                        cancellation,
-                        progress,
-                    )
-                } else {
-                    convert_image_file(
-                        &source,
-                        &destination,
-                        &ConversionLimits::default(),
-                        cancellation,
-                        progress,
-                    )
-                };
-                Finished::Converted {
-                    raw: bundle.then_some(source),
-                    raw_diagnostics: Vec::new(),
-                    result,
+        let label = match mode {
+            ConversionMode::PartialRawBundle => "Recovering partial M1 logs…",
+            ConversionMode::Image | ConversionMode::RawBundle => "Converting M1 logs…",
+        };
+        self.download_started = None;
+        self.start_job(label, ctx, move |cancellation, tx, ctx| {
+            let mut last_emit: Option<(ConversionStage, Instant)> = None;
+            let progress = |progress: ConversionProgress| {
+                let now = Instant::now();
+                let stage = progress.stage;
+                let should_emit = last_emit.is_none_or(|(prev_stage, time)| {
+                    prev_stage != stage
+                        || progress.files_complete == progress.files_total
+                        || now.saturating_duration_since(time) >= PROGRESS_EMIT_INTERVAL
+                });
+                if should_emit && tx.try_send(JobEvent::Converting(progress)).is_ok() {
+                    last_emit = Some((stage, now));
+                    ctx.request_repaint();
                 }
-            },
-        );
+            };
+            let result = match mode {
+                ConversionMode::Image => convert_image_file(
+                    &source,
+                    &destination,
+                    &ConversionLimits::default(),
+                    cancellation,
+                    progress,
+                ),
+                ConversionMode::RawBundle => convert_capture_directory(
+                    &source,
+                    &destination,
+                    &ConversionLimits::default(),
+                    cancellation,
+                    progress,
+                ),
+                ConversionMode::PartialRawBundle => recover_capture_directory(
+                    &source,
+                    &destination,
+                    &ConversionLimits::default(),
+                    cancellation,
+                    progress,
+                ),
+            };
+            Finished::Converted {
+                raw: matches!(
+                    mode,
+                    ConversionMode::RawBundle | ConversionMode::PartialRawBundle
+                )
+                .then_some(source),
+                raw_diagnostics: Vec::new(),
+                result,
+            }
+        });
     }
 
     fn start_job(
@@ -582,6 +668,7 @@ impl M1DownloadUi {
         self.progress = None;
         self.conversion_progress = None;
         self.result_directory = None;
+        self.recoverable_bundle = None;
         self.recordings.clear();
         match std::thread::Builder::new()
             .name("i3rs-m1-download".into())
@@ -602,7 +689,10 @@ impl M1DownloadUi {
                     label,
                 })
             }
-            Err(error) => self.status = format!("Could not start download worker: {error}"),
+            Err(error) => {
+                self.download_started = None;
+                self.status = format!("Could not start download worker: {error}");
+            }
         }
     }
 
@@ -634,6 +724,7 @@ impl M1DownloadUi {
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.job = None;
+                    self.download_started = None;
                     self.progress = None;
                     self.conversion_progress = None;
                     self.status =
@@ -648,8 +739,10 @@ impl M1DownloadUi {
     }
 
     fn finish(&mut self, finished: Finished) {
+        self.download_started = None;
         self.progress = None;
         self.conversion_progress = None;
+        self.recoverable_bundle = None;
         match finished {
             Finished::Scan(Ok(report)) => {
                 self.status = format!(
@@ -676,8 +769,13 @@ impl M1DownloadUi {
                 self.status =
                     "Inspection finished. Choose systems and a destination folder.".into();
             }
-            Finished::Inspect(_, Err(error)) | Finished::DownloadFailed(error) => {
+            Finished::Inspect(_, Err(error)) => {
                 self.result_directory = error.bundle_directory.clone();
+                self.status = error.to_string();
+            }
+            Finished::DownloadFailed(error) => {
+                self.result_directory = error.bundle_directory.clone();
+                self.recoverable_bundle = error.bundle_directory.clone();
                 self.status = error.to_string();
             }
             Finished::Converted {
@@ -740,6 +838,28 @@ fn conversion_stage_label(stage: ConversionStage) -> &'static str {
         ConversionStage::PreparingOutput => "Preparing LD recordings",
         ConversionStage::WritingOutput => "Writing LD recordings",
         ConversionStage::Finished => "Conversion finished",
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1_000_000 {
+        format!("{:.2} MB", bytes as f64 / 1_000_000.0)
+    } else if bytes >= 1_000 {
+        format!("{:.1} kB", bytes as f64 / 1_000.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_rate(bytes: u64, elapsed: Duration) -> String {
+    if bytes == 0 || elapsed < Duration::from_millis(50) {
+        return String::new();
+    }
+    let kbps = bytes as f64 / elapsed.as_secs_f64() / 1_000.0;
+    if kbps >= 1_000.0 {
+        format!("{:.2} MB/s", kbps / 1_000.0)
+    } else {
+        format!("{kbps:.0} kB/s")
     }
 }
 
@@ -955,5 +1075,29 @@ mod tests {
         assert!(ui.result_directory.is_none());
         ui.shutdown_gracefully();
         assert!(ui.job.is_none());
+    }
+
+    #[test]
+    fn download_failure_retains_recoverable_bundle_and_formats_rates() {
+        let mut ui = M1DownloadUi::default();
+        let bundle = PathBuf::from("/tmp/interrupted-m1-bundle");
+        ui.finish(Finished::DownloadFailed(CaptureError {
+            kind: i3rs_core::m1::capture::CaptureErrorKind::BoundariesChanged(vec![0]),
+            bundle_directory: Some(bundle.clone()),
+            manifest_diagnostic: None,
+        }));
+        assert_eq!(ui.result_directory, Some(bundle.clone()));
+        assert_eq!(ui.recoverable_bundle, Some(bundle));
+
+        // Successful scan or conversion clears the stale recoverable bundle.
+        ui.finish(Finished::Scan(Err("network unavailable".into())));
+        assert!(ui.recoverable_bundle.is_none());
+
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2_500), "2.5 kB");
+        assert_eq!(format_bytes(2_500_000), "2.50 MB");
+        assert_eq!(format_rate(1_000_000, Duration::from_millis(10)), "");
+        assert_eq!(format_rate(500_000, Duration::from_secs(1)), "500 kB/s");
+        assert_eq!(format_rate(2_440_000, Duration::from_secs(1)), "2.44 MB/s");
     }
 }

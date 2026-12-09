@@ -17,6 +17,8 @@ use super::telemetry::{
     DecodedTelemetry, TIMESTAMP_POLICY, TelemetryLimits, decode_stream_with_capture_start,
     parse_setups,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use super::telemetry::{LoggingSetups, StreamDecoder};
 use super::transform::{XZ_RECORD_ENCODING, decode_xz_record};
 
 const SETUPS: u32 = 0x0200_0020;
@@ -153,6 +155,102 @@ pub fn decode_parts_allowing_mid_stream(
     decode_parts_with_capture_start(setups, metadata, stream, session, limits, true, false)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct PreparedCaptureContext {
+    pub setups: LoggingSetups,
+    pub catalog: Catalog,
+    pub unreferenced_metadata: bool,
+}
+
+/// Validate and decode setup and metadata records for streaming sector decode
+/// from a raw capture directory without concatenating all sectors in memory.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn prepare_capture_context(
+    setup_record: MoRecord<'_>,
+    metadata_record: MoRecord<'_>,
+    combined_bytes: usize,
+    session: &Session,
+    limits: &ImageDecodeLimits,
+) -> Result<PreparedCaptureContext, String> {
+    validate_limits(limits)?;
+    if combined_bytes > limits.max_image_bytes {
+        return Err("M1 record parts exceed the combined input byte limit".into());
+    }
+    validate_session_text(session)?;
+    let mut budget = HeaderBudget(limits.telemetry.max_records);
+    for _ in 0..3 {
+        budget.take()?;
+    }
+    if setup_record.header.record_type != SETUPS
+        || metadata_record.header.record_type != METADATA_LIST
+    {
+        return Err(
+            "M1 parts require setup-list, metadata-list and binary-stream record types".into(),
+        );
+    }
+    plain(setup_record, "logging setup list")?;
+    plain(metadata_record, "logging metadata list")?;
+    let required_guid = setup_metadata_guid(setup_record, &mut budget)?;
+    let entries = metadata_entries(metadata_record, &mut budget)?;
+    let config = entries
+        .get(&required_guid)
+        .ok_or("logging setups have no matching metadata GUID in the image")?;
+    if config.header.encoding != XZ_RECORD_ENCODING || config.header.flags != 0 {
+        return Err(
+            "logging metadata XML requires the supported encoding-31/index-0 layout".into(),
+        );
+    }
+    let setups = parse_setups(setup_record, limits.telemetry).map_err(|error| error.to_string())?;
+    let max_xml_record_bytes = limits
+        .max_decoded_bytes
+        .min(super::catalog::MAX_XML_BYTES + MO_HEADER_SIZE);
+    let decoded_config = decode_xz_record(config, max_xml_record_bytes, limits.max_xz_memory_kib)?;
+    let catalog = parse_catalog(&decoded_config[MO_HEADER_SIZE..], limits.max_catalog_items)?;
+    Ok(PreparedCaptureContext {
+        setups,
+        catalog,
+        unreferenced_metadata: entries.len() > 1,
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn finish_stream_decode(
+    decoder: StreamDecoder<'_>,
+    catalog: &Catalog,
+    session: Session,
+    unreferenced_metadata: bool,
+    from_raw_capture: bool,
+) -> Result<DecodedImage, String> {
+    let (telemetry, skipped, omitted_systems) =
+        decoder.finish().map_err(|error| error.to_string())?;
+    Ok(build_decoded_image(
+        telemetry,
+        skipped,
+        omitted_systems,
+        catalog,
+        session,
+        unreferenced_metadata,
+        from_raw_capture,
+    ))
+}
+
+fn validate_session_text(session: &Session) -> Result<(), String> {
+    for text in [
+        &session.date,
+        &session.time,
+        &session.driver,
+        &session.vehicle_id,
+        &session.venue,
+        &session.short_comment,
+        &session.device_type,
+    ] {
+        if text.len() > MAX_SESSION_TEXT_BYTES || text.contains('\0') {
+            return Err("M1 session metadata exceeds its text limit or contains NUL".into());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn decode_parts_with_capture_start(
     setups: MoRecord<'_>,
     metadata: MoRecord<'_>,
@@ -171,19 +269,7 @@ pub(super) fn decode_parts_with_capture_start(
             .filter(|length| *length <= limits.max_image_bytes)
             .ok_or("M1 record parts exceed the combined input byte limit")?;
     }
-    for text in [
-        &session.date,
-        &session.time,
-        &session.driver,
-        &session.vehicle_id,
-        &session.venue,
-        &session.short_comment,
-        &session.device_type,
-    ] {
-        if text.len() > MAX_SESSION_TEXT_BYTES || text.contains('\0') {
-            return Err("M1 session metadata exceeds its text limit or contains NUL".into());
-        }
-    }
+    validate_session_text(&session)?;
     let mut budget = HeaderBudget(limits.telemetry.max_records);
     for _ in 0..3 {
         budget.take()?;
@@ -247,6 +333,26 @@ fn decode_records(
         allow_mid_stream_start,
     )
     .map_err(|error| error.to_string())?;
+    Ok(build_decoded_image(
+        telemetry,
+        skipped,
+        omitted_systems,
+        &catalog,
+        session,
+        entries.len() > 1,
+        from_raw_capture,
+    ))
+}
+
+fn build_decoded_image(
+    telemetry: DecodedTelemetry,
+    skipped: [usize; 8],
+    omitted_systems: Vec<u8>,
+    catalog: &Catalog,
+    session: Session,
+    unreferenced_metadata: bool,
+    from_raw_capture: bool,
+) -> DecodedImage {
     let mut warnings = Vec::new();
     if !from_raw_capture {
         warnings.push("Image enable/permission records remain opaque; conversion permissions and image signatures were not validated.".into());
@@ -267,22 +373,22 @@ fn decode_records(
             system + 1
         ));
     }
-    append_catalog_warnings(&catalog, &telemetry, &mut warnings);
+    append_catalog_warnings(catalog, &telemetry, &mut warnings);
     if telemetry.used_default_clock {
         warnings.push(
             "Using Tune's 125 MHz fallback clock; the board-specific clock has not been established."
                 .into(),
         );
     }
-    if entries.len() > 1 {
+    if unreferenced_metadata {
         warnings.push("Unreferenced logging metadata catalogs were not decoded.".into());
     }
-    Ok(DecodedImage {
+    DecodedImage {
         telemetry,
         session,
         omitted_systems,
         warnings,
-    })
+    }
 }
 
 fn append_catalog_warnings(

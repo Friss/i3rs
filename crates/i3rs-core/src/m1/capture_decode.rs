@@ -16,9 +16,12 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use super::capture::{CaptureManifest, CaptureState, RAW_CAPTURE_FORMAT};
-use super::image_decode::{DecodedImage, ImageDecodeLimits, decode_parts_with_capture_start};
-use super::log_image::{MO_HEADER_SIZE, MoRecord, MoRecordHeader, MoRecordIter};
+use super::image_decode::{
+    DecodedImage, ImageDecodeLimits, finish_stream_decode, prepare_capture_context,
+};
+use super::log_image::{MO_HEADER_SIZE, MoRecord, MoRecordIter};
 use super::log_info::{INFO_RECORD_TYPE, LogInfo};
+use super::telemetry::StreamDecoder;
 use super::transport::CancellationToken;
 use crate::Session;
 
@@ -154,10 +157,12 @@ fn decode_bundle(
         return Err("unsupported raw capture format".into());
     }
     if partial {
-        if manifest.state != CaptureState::Incomplete || manifest.boundaries_unchanged.is_some() {
+        if !matches!(
+            manifest.state,
+            CaptureState::Incomplete | CaptureState::Inconsistent
+        ) {
             return Err(
-                "partial recovery requires an interrupted capture without a final boundary check"
-                    .into(),
+                "partial recovery requires an incomplete or boundary-changed capture".into(),
             );
         }
     } else if manifest.state != CaptureState::Complete
@@ -276,9 +281,6 @@ fn decode_bundle(
         return Err("raw capture manifest total does not match its files".into());
     }
     let before_index = before_index.ok_or("raw capture has no initial logging info")?;
-    if partial && after_index.is_some() {
-        return Err("partial recovery requires a capture without final logging info".into());
-    }
     if !partial && after_index.is_none() {
         return Err("raw capture has no final logging info".into());
     }
@@ -304,12 +306,27 @@ fn decode_bundle(
         .map(|bytes| LogInfo::parse_with_limit(bytes, limits.image.telemetry.max_records))
         .transpose()
         .map_err(|e| e.to_string())?;
+    let device_mapping = |info: &LogInfo<'_>| {
+        info.device.as_ref().map(|device| {
+            (
+                device.last_sector(),
+                device.address_numerator(),
+                device.address_denominator(),
+            )
+        })
+    };
+    if !partial
+        && let Some(after) = &after
+        && device_mapping(&before) != device_mapping(after)
+    {
+        return Err("captured device sector mapping changed".into());
+    }
     let mut expected = Vec::new();
     for &system in &manifest.selected_systems {
         let initial = before
             .system(system)
             .ok_or("selected system missing from initial logging info")?;
-        if let Some(after) = &after {
+        if !partial && let Some(after) = &after {
             let final_system = after
                 .system(system)
                 .ok_or("selected system missing from final logging info")?;
@@ -366,44 +383,22 @@ fn decode_bundle(
     }
     let setup_bytes = read_record(setups_index)?;
     let metadata_bytes = read_record(metadata_index)?;
-    let mut joined = Vec::new();
-    joined
-        .try_reserve_exact(stream_bytes)
-        .map_err(|_| "could not allocate bounded capture stream")?;
-    let mut logical_ids = BTreeSet::new();
     for (index, role) in roles.iter().enumerate() {
-        match role {
-            Role::Sector(system, _) => {
-                let bytes = read_record(index)?;
-                let id = sector_identity(&bytes)?;
-                if !logical_ids.insert((*system, id)) {
-                    return Err("duplicate captured logical sector identifier".into());
-                }
-                let padding = (4 - joined.len() % 4) % 4;
-                let new_len = joined
-                    .len()
-                    .checked_add(padding)
-                    .and_then(|n| n.checked_add(bytes.len()))
-                    .ok_or("raw capture stream size overflow")?;
-                if new_len > limits.image.max_image_bytes || new_len > u32::MAX as usize {
-                    return Err("raw capture stream exceeds byte limit".into());
-                }
-                if new_len > joined.capacity() {
-                    joined
-                        .try_reserve_exact(new_len - joined.len())
-                        .map_err(|_| "could not allocate bounded capture stream")?;
-                }
-                joined.resize(joined.len() + padding, 0);
-                joined.extend_from_slice(&bytes);
-            }
-            Role::Permissions => {
-                let bytes = read_record(index)?;
-                LogInfo::parse_with_limit(&bytes, limits.image.telemetry.max_records)
-                    .map_err(|e| e.to_string())?;
-            }
-            _ => {}
+        if matches!(role, Role::Permissions) {
+            let bytes = read_record(index)?;
+            LogInfo::parse_with_limit(&bytes, limits.image.telemetry.max_records)
+                .map_err(|e| e.to_string())?;
         }
     }
+    if stream_bytes > u32::MAX as usize {
+        return Err("raw capture stream exceeds byte limit".into());
+    }
+    let combined_bytes = setup_bytes
+        .len()
+        .checked_add(metadata_bytes.len())
+        .and_then(|n| n.checked_add(MO_HEADER_SIZE))
+        .and_then(|n| n.checked_add(stream_bytes))
+        .ok_or("raw capture decode size overflow")?;
     let session = Session {
         date: String::new(),
         time: String::new(),
@@ -416,25 +411,52 @@ fn decode_bundle(
         device_version: 0,
         num_channels_header: 0,
     };
-    let stream = MoRecord {
-        offset: 0,
-        header: MoRecordHeader {
-            flags: 0,
-            encoding: 0,
-            record_type: 0x0101_0002,
-            payload_len: u32::try_from(joined.len())
-                .map_err(|_| "raw capture stream size overflow")?,
-        },
-        payload: &joined,
-    };
-    check_cancelled(cancellation)?;
-    let mut decoded = decode_parts_with_capture_start(
+    let context = prepare_capture_context(
         exact_record(&setup_bytes)?,
         exact_record(&metadata_bytes)?,
-        stream,
-        session,
+        combined_bytes,
+        &session,
         &limits.image,
+    )?;
+    let mut decoder = StreamDecoder::new(
+        &context.setups,
+        &context.catalog,
+        limits.image.telemetry,
         true,
+    )
+    .map_err(|error| error.to_string())?;
+
+    // Stream sector files oldest-first (reverse of newest-first manifest order),
+    // reusing one bounded read buffer instead of concatenating all sectors in RAM.
+    let mut logical_ids = BTreeSet::new();
+    let mut sector_buffer = Vec::new();
+    for (index, role) in roles.iter().enumerate().rev() {
+        let Role::Sector(system, _) = role else {
+            continue;
+        };
+        check_cancelled(cancellation)?;
+        let entry = &manifest.files[index];
+        directory.read_into(
+            &entry.file_name,
+            role.cap(limits),
+            Some(entry.bytes),
+            &mut sector_buffer,
+        )?;
+        let (sector_record, id) = validate_sector_record(&sector_buffer, *system)?;
+        if !logical_ids.insert((*system, id)) {
+            return Err("duplicate captured logical sector identifier".into());
+        }
+        decoder
+            .feed_sector(sector_record)
+            .map_err(|error| error.to_string())?;
+    }
+    drop(sector_buffer);
+    check_cancelled(cancellation)?;
+    let mut decoded = finish_stream_decode(
+        decoder,
+        &context.catalog,
+        session,
+        context.unreferenced_metadata,
         true,
     )?;
     check_cancelled(cancellation)?;
@@ -443,10 +465,19 @@ fn decode_bundle(
     }
     decoded.warnings.push("Decoded an i3rs raw capture bundle, not an official MoTeC logged-data image. Acquisition boundary checks do not establish an atomic ECU snapshot.".into());
     if partial {
-        decoded.warnings.push(format!(
-            "Partial capture: saved {} of {} planned sectors. Final ECU boundaries were not verified.",
-            actual.len(), expected.len(),
-        ));
+        if manifest.state == CaptureState::Inconsistent {
+            decoded.warnings.push(format!(
+                "Partial recovery from an inconsistent capture ({} of {} planned sectors saved): ECU logging boundaries or source records changed during acquisition.",
+                actual.len(),
+                expected.len(),
+            ));
+        } else {
+            decoded.warnings.push(format!(
+                "Partial capture: saved {} of {} planned sectors. Final ECU boundaries were not verified.",
+                actual.len(),
+                expected.len(),
+            ));
+        }
     }
     decoded.warnings.push("Recording identity and calendar metadata were unavailable in the raw capture; those session fields are blank.".into());
     Ok(decoded)
@@ -476,45 +507,60 @@ fn exact_record(bytes: &[u8]) -> Result<MoRecord<'_>, String> {
     Ok(record)
 }
 fn validate_record(bytes: &[u8], role: Role) -> Result<(), String> {
+    if let Role::Sector(system, _) = role {
+        return validate_sector_record(bytes, system).map(|_| ());
+    }
     let record = exact_record(bytes)?;
     if record.header.record_type != role.record_type() || record.header.encoding != 0 {
         return Err("captured record has an unexpected type or encoding".into());
     }
-    let expected_system = match role {
-        Role::Sector(system, _) => system,
-        _ => 0,
-    };
-    if record.header.flags != expected_system {
+    if record.header.flags != 0 {
         return Err("captured record system header differs from manifest".into());
-    }
-    if let Role::Sector(..) = role {
-        let first = MoRecordIter::new(record.payload, 1)
-            .next()
-            .ok_or("captured sector has no identifier")?
-            .map_err(|e| e.to_string())?;
-        if first.header.record_type != 0x0201_004d
-            || first.header.encoding != 0
-            || first.header.flags != 0
-            || first.payload.len() != 4
-        {
-            return Err("captured sector has an invalid logical identifier".into());
-        }
     }
     Ok(())
 }
 
-fn sector_identity(bytes: &[u8]) -> Result<u32, String> {
-    let sector = exact_record(bytes)?;
-    let first = MoRecordIter::new(sector.payload, 1)
+fn validate_sector_record(
+    bytes: &[u8],
+    expected_system: u8,
+) -> Result<(MoRecord<'_>, u32), String> {
+    let record = exact_record(bytes)?;
+    if record.header.record_type != 0x0200_004c || record.header.encoding != 0 {
+        return Err("captured record has an unexpected type or encoding".into());
+    }
+    if record.header.flags != expected_system {
+        return Err("captured record system header differs from manifest".into());
+    }
+    let first = MoRecordIter::new(record.payload, 1)
         .next()
-        .ok_or("missing sector identifier")?
+        .ok_or("captured sector has no identifier")?
         .map_err(|e| e.to_string())?;
-    Ok(u32::from_be_bytes(
+    if first.header.record_type != 0x0201_004d
+        || first.header.encoding != 0
+        || first.header.flags != 0
+        || first.payload.len() != 4
+    {
+        return Err("captured sector has an invalid logical identifier".into());
+    }
+    let id = u32::from_be_bytes(
         first
             .payload
             .try_into()
             .map_err(|_| "invalid logical sector identifier")?,
-    ))
+    );
+    Ok((record, id))
+}
+
+fn validate_basename(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || Path::new(name).components().count() != 1
+        || name.contains(['/', '\\'])
+        || name == "."
+        || name == ".."
+    {
+        return Err("capture filename is not a plain basename".into());
+    }
+    Ok(())
 }
 
 struct BundleDirectory {
@@ -550,14 +596,7 @@ impl BundleDirectory {
         }
     }
     fn open_file(&self, name: &str) -> Result<File, String> {
-        if name.is_empty()
-            || Path::new(name).components().count() != 1
-            || name.contains(['/', '\\'])
-            || name == "."
-            || name == ".."
-        {
-            return Err("capture filename is not a plain basename".into());
-        }
+        validate_basename(name)?;
         #[cfg(unix)]
         {
             use std::os::fd::{AsRawFd, FromRawFd};
@@ -612,32 +651,85 @@ impl BundleDirectory {
         }
     }
     fn check_size(&self, name: &str, expected: u64) -> Result<(), String> {
-        let file = self.open_file(name)?;
-        if file.metadata().map_err(|e| e.to_string())?.len() != expected {
-            return Err("captured file size differs from manifest".into());
+        validate_basename(name)?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let cname =
+                std::ffi::CString::new(name).map_err(|_| "capture filename contains NUL")?;
+            let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: `self.handle` is a pinned directory fd, `cname` is a valid
+            // NUL-terminated basename, and `stat` is a valid output buffer.
+            let rc = unsafe {
+                libc::fstatat(
+                    self.handle.as_raw_fd(),
+                    cname.as_ptr(),
+                    stat.as_mut_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if rc != 0 {
+                return Err(format!(
+                    "could not open capture record: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            // SAFETY: `fstatat` returned 0, initializing `stat`.
+            let stat = unsafe { stat.assume_init() };
+            let file_type = stat.st_mode & libc::S_IFMT;
+            if file_type == libc::S_IFLNK {
+                return Err("could not open capture record: symlink is not allowed".into());
+            }
+            if file_type != libc::S_IFREG {
+                return Err("captured record is not a regular file".into());
+            }
+            if stat.st_size < 0 || stat.st_size as u64 != expected {
+                return Err("captured file size differs from manifest".into());
+            }
+            Ok(())
         }
-        Ok(())
+        #[cfg(not(unix))]
+        {
+            let file = self.open_file(name)?;
+            if file.metadata().map_err(|e| e.to_string())?.len() != expected {
+                return Err("captured file size differs from manifest".into());
+            }
+            Ok(())
+        }
     }
     fn read(&self, name: &str, cap: usize, expected: Option<u64>) -> Result<Vec<u8>, String> {
+        let mut bytes = Vec::new();
+        self.read_into(name, cap, expected, &mut bytes)?;
+        Ok(bytes)
+    }
+    fn read_into(
+        &self,
+        name: &str,
+        cap: usize,
+        expected: Option<u64>,
+        bytes: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        bytes.clear();
         let mut file = self.open_file(name)?;
         let before = file.metadata().map_err(|e| e.to_string())?.len();
         if before > cap as u64 || expected.is_some_and(|n| n != before) {
             return Err("capture file exceeds limit or differs from manifest size".into());
         }
         let count = usize::try_from(before).map_err(|_| "capture file size overflow")?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(count)
-            .map_err(|_| "could not allocate bounded capture record")?;
+        if bytes.capacity() < count {
+            bytes
+                .try_reserve_exact(count - bytes.len())
+                .map_err(|_| "could not allocate bounded capture record")?;
+        }
         let bound = before.checked_add(1).ok_or("capture read size overflow")?;
         (&mut file)
             .take(bound)
-            .read_to_end(&mut bytes)
+            .read_to_end(bytes)
             .map_err(|e| e.to_string())?;
         if bytes.len() != count || file.metadata().map_err(|e| e.to_string())?.len() != before {
             return Err("captured file changed during reading".into());
         }
-        Ok(bytes)
+        Ok(())
     }
 }
 
@@ -1089,5 +1181,61 @@ mod tests {
         );
         assert_eq!(fs::read(&outside).unwrap(), setups());
         fs::remove_file(outside).unwrap();
+    }
+
+    #[test]
+    fn device_mapping_mismatch_fails_complete_decode_and_inconsistent_bundle_recovers_partially() {
+        let (f, mut manifest) = fixture();
+        // Inject a DeviceInfo record into after-info only, changing the sector mapping.
+        let mut device = [0u8; 56];
+        device[16..20].copy_from_slice(&1u32.to_be_bytes());
+        device[40..44].copy_from_slice(&9u32.to_be_bytes());
+        device[44..48].copy_from_slice(&1u32.to_be_bytes());
+        let mut system = [0u8; 16];
+        system[12..16].copy_from_slice(&2u32.to_be_bytes());
+        let changed_after = record(
+            crate::m1::log_info::INFO_RECORD_TYPE,
+            0,
+            0,
+            &joined(vec![
+                record(crate::m1::log_info::DEVICE_INFO_RECORD_TYPE, 0, 0, &device),
+                record(crate::m1::log_info::LOG_SYSTEM_RECORD_TYPE, 0, 0, &system),
+            ]),
+        );
+        let after_entry = manifest.files.last_mut().unwrap();
+        manifest.total_bytes =
+            manifest.total_bytes - after_entry.bytes + changed_after.len() as u64;
+        after_entry.bytes = changed_after.len() as u64;
+        after_entry.expected_bytes = after_entry.bytes;
+        fs::write(f.0.join(&after_entry.file_name), &changed_after).unwrap();
+        save_manifest(&f.0, &manifest);
+
+        assert!(
+            decode_capture(&f.0, &ImageDecodeLimits::default())
+                .unwrap_err()
+                .contains("device sector mapping")
+        );
+
+        // An Inconsistent capture (e.g., boundaries shifted while saving) can
+        // still be explicitly recovered with decode_partial_capture.
+        manifest.state = CaptureState::Inconsistent;
+        manifest.boundaries_unchanged = Some(false);
+        manifest.error = Some("logging boundaries changed during acquisition".into());
+        save_manifest(&f.0, &manifest);
+
+        let recovered = decode_partial_capture(
+            &f.0,
+            &ImageDecodeLimits::default(),
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        let samples = &recovered.telemetry.systems[0].segments[0].channels[0].samples;
+        assert_eq!(samples.len(), 2);
+        assert!(
+            recovered
+                .warnings
+                .iter()
+                .any(|w| w.contains("inconsistent capture"))
+        );
     }
 }

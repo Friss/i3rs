@@ -316,21 +316,438 @@ struct SystemState {
     high: Option<u32>,
     anchor: Option<u64>,
     previous: Option<u64>,
-    current: BTreeMap<(u32, u32), TelemetryChannel>,
+    current_slots: Vec<Option<TelemetryChannel>>,
+    has_active_channels: bool,
     segments: Vec<DecodedSegment>,
 }
 impl SystemState {
     fn flush(&mut self) {
-        if !self.current.is_empty() {
+        if self.has_active_channels {
+            let mut channels: Vec<TelemetryChannel> = self
+                .current_slots
+                .iter_mut()
+                .filter_map(Option::take)
+                .collect();
+            channels.sort_unstable_by_key(|ch| (ch.base, ch.address));
             self.segments.push(DecodedSegment {
                 index: self.segments.len(),
                 start_ticks: self.anchor.unwrap(),
                 end_ticks: self.previous.unwrap(),
-                channels: std::mem::take(&mut self.current).into_values().collect(),
+                channels,
             });
+            self.has_active_channels = false;
         }
         self.anchor = None;
         self.previous = None;
+    }
+}
+
+struct ResolvedEntry<'a> {
+    base: u32,
+    address: u32,
+    data_type: ValueType,
+    display_scale: f64,
+    display_offset: f64,
+    is_traction_aim: bool,
+    definition: &'a super::catalog::ChannelDefinition,
+    slot: usize,
+}
+
+struct ResolvedGroup<'a> {
+    words: usize,
+    frequency_hz: f64,
+    entries: Vec<ResolvedEntry<'a>>,
+}
+
+struct ResolvedSetup<'a> {
+    groups: Box<[Option<ResolvedGroup<'a>>; 256]>,
+    next_slot: usize,
+}
+
+impl<'a> ResolvedSetup<'a> {
+    fn new() -> Self {
+        Self {
+            groups: Box::new(std::array::from_fn(|_| None)),
+            next_slot: 0,
+        }
+    }
+}
+
+/// Incremental sector-by-sector decoder shared by `.m1dli` image decoding and
+/// streaming raw capture decoding (which feeds sectors oldest-first without
+/// concatenating hundreds of megabytes into one contiguous buffer).
+pub(super) struct StreamDecoder<'a> {
+    setups: &'a LoggingSetups,
+    catalog: &'a Catalog,
+    limits: TelemetryLimits,
+    allow_mid_stream_start: bool,
+    clock_hz: f64,
+    budget: Budget,
+    sectors_seen: usize,
+    samples_left: usize,
+    total_channels: usize,
+    channel_text_bytes: usize,
+    sector_ids: BTreeSet<(u8, u32)>,
+    states: BTreeMap<u8, SystemState>,
+    resolved: BTreeMap<(u8, [u8; 16]), ResolvedSetup<'a>>,
+}
+
+impl<'a> StreamDecoder<'a> {
+    pub(super) fn new(
+        setups: &'a LoggingSetups,
+        catalog: &'a Catalog,
+        limits: TelemetryLimits,
+        allow_mid_stream_start: bool,
+    ) -> Result<Self, TelemetryError> {
+        let clock_hz = catalog.sys_clock_hz.unwrap_or(125_000_000.0);
+        if !clock_hz.is_finite() || clock_hz <= 0.0 {
+            return Err(invalid("invalid logging clock frequency"));
+        }
+        let mut budget = Budget {
+            left: limits.max_records,
+        };
+        budget.take()?; // Outer stream header.
+        Ok(Self {
+            setups,
+            catalog,
+            limits,
+            allow_mid_stream_start,
+            clock_hz,
+            budget,
+            sectors_seen: 0,
+            samples_left: limits.max_samples,
+            total_channels: 0,
+            channel_text_bytes: 0,
+            sector_ids: BTreeSet::new(),
+            states: BTreeMap::new(),
+            resolved: BTreeMap::new(),
+        })
+    }
+
+    /// Feed one sector record in chronological (oldest-first) order, charging
+    /// the sector header itself against the record and sector limits.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn feed_sector(&mut self, sector: MoRecord<'_>) -> Result<(), TelemetryError> {
+        self.budget.take()?;
+        if self.sectors_seen >= self.limits.max_sectors {
+            return Err(invalid("telemetry sector limit exceeded"));
+        }
+        self.sectors_seen += 1;
+        self.process_sector(sector)
+    }
+
+    fn process_sector(&mut self, sector: MoRecord<'_>) -> Result<(), TelemetryError> {
+        kind(sector, SECTOR)?;
+        let system = sector.header.flags;
+        if system >= 8 {
+            return Err(invalid("logging sector system must be in 0..8"));
+        }
+        let state = self.states.entry(system).or_default();
+        let mut sector_id = None;
+        for packet in MoRecordIter::new(sector.payload, self.budget.left) {
+            let packet = packet.map_err(|e| invalid(e.to_string()))?;
+            self.budget.take()?;
+            plain(packet)?;
+            match packet.header.record_type {
+                SECTOR_ID => {
+                    if packet.payload.len() != 4 || sector_id.is_some() {
+                        return Err(invalid("invalid or duplicate sector identifier"));
+                    }
+                    let id = word(packet.payload, 0)?;
+                    if !self.sector_ids.insert((system, id)) {
+                        return Err(invalid("duplicate logging sector identifier"));
+                    }
+                    sector_id = Some(id);
+                }
+                POWER_ON => {
+                    if !packet.payload.is_empty() {
+                        return Err(invalid("invalid power-on record length"));
+                    }
+                    state.flush();
+                    state.synchronized = true;
+                    state.high = None;
+                    state.setup = None;
+                }
+                FIRMWARE_STARTED => {
+                    if !packet.payload.is_empty() {
+                        return Err(invalid("invalid firmware-start record length"));
+                    }
+                    // A soft/watchdog reset can restart the ECU clock without
+                    // a preceding power-on record.
+                    if state.previous.is_some() || state.has_active_channels {
+                        state.flush();
+                        state.synchronized = true;
+                        state.high = None;
+                        state.setup = None;
+                    }
+                }
+                SETUP_ID => {
+                    let guid: [u8; 16] = packet
+                        .payload
+                        .try_into()
+                        .map_err(|_| invalid("invalid logging configuration GUID"))?;
+                    if !self.setups.configurations.contains_key(&(system, guid)) {
+                        return Err(invalid("logged data has no matching logging configuration"));
+                    }
+                    if state.setup.is_some_and(|old| old != guid) {
+                        state.flush();
+                    }
+                    state.setup = Some(guid);
+                }
+                TIMING => {
+                    if packet.payload.len() != 4 {
+                        return Err(invalid("invalid high-timing record length"));
+                    }
+                    state.high = Some(word(packet.payload, 0)?);
+                }
+                SYSINFO => {
+                    if packet.payload.len() < 4 {
+                        return Err(invalid("truncated system-information packet"));
+                    }
+                    // Debug text carries its own low timestamp but no samples.
+                }
+                VALUES => {
+                    if packet.payload.len() < 8 || packet.payload.len() % 4 != 0 {
+                        return Err(invalid("invalid logging values packet length"));
+                    }
+                    let body = packet.payload.len() - 4;
+                    if crc32fast::hash(&packet.payload[..body]) != word(packet.payload, body)? {
+                        return Err(invalid("logging values packet CRC mismatch"));
+                    }
+                    // A circular buffer can begin mid-recording even when all
+                    // planned sectors were downloaded. CRC-check these packets
+                    // but wait for explicit setup and clock markers to decode.
+                    if self.allow_mid_stream_start
+                        && !state.synchronized
+                        && (state.setup.is_none() || state.high.is_none())
+                    {
+                        state.leading_packets_skipped += 1;
+                        continue;
+                    }
+                    state.synchronized = true;
+                    let guid = state
+                        .setup
+                        .ok_or_else(|| invalid("numeric packet precedes logging configuration"))?;
+                    let group_index = packet.header.flags;
+                    let resolved_setup = self
+                        .resolved
+                        .entry((system, guid))
+                        .or_insert_with(ResolvedSetup::new);
+                    let expected_words = match &resolved_setup.groups[usize::from(group_index)] {
+                        Some(group) => group.words,
+                        None => {
+                            let setup = &self.setups.configurations[&(system, guid)];
+                            let raw_group = setup.groups.get(&group_index).ok_or_else(|| {
+                                invalid("numeric packet has no matching packet configuration")
+                            })?;
+                            raw_group.words
+                        }
+                    };
+                    if (packet.payload.len() - 8) / 4 != expected_words {
+                        return Err(invalid(
+                            "numeric packet word count differs from configuration",
+                        ));
+                    }
+                    let high = state
+                        .high
+                        .ok_or_else(|| invalid("numeric packet precedes high-timing marker"))?;
+                    let ticks = (u64::from(high) << 32) | u64::from(word(packet.payload, 0)?);
+                    if state.previous.is_some_and(|previous| ticks < previous) {
+                        return Err(invalid(
+                            "logging clock moved backwards without a power-on marker",
+                        ));
+                    }
+                    state.previous = Some(ticks);
+                    let anchor = *state.anchor.get_or_insert(ticks);
+                    let time_seconds = (ticks - anchor) as f64 / self.clock_hz;
+                    if !time_seconds.is_finite() {
+                        return Err(invalid("logging timestamp exceeds numeric range"));
+                    }
+                    let group = match &resolved_setup.groups[usize::from(group_index)] {
+                        Some(group) => group,
+                        None => {
+                            let setup = &self.setups.configurations[&(system, guid)];
+                            let raw_group = &setup.groups[&group_index];
+                            let frequency = *self
+                                .catalog
+                                .events
+                                .get(&u32::from(group_index))
+                                .ok_or_else(|| {
+                                    invalid(
+                                        "logging packet scheduler event is missing from metadata",
+                                    )
+                                })?;
+                            if !frequency.is_finite() || frequency <= 0.0 {
+                                return Err(invalid("invalid logging scheduler frequency"));
+                            }
+                            if raw_group.words > self.samples_left {
+                                return Err(invalid("telemetry sample limit exceeded"));
+                            }
+                            let mut entries = Vec::with_capacity(raw_group.entries.len());
+                            for &(base, address) in &raw_group.entries {
+                                let definition =
+                                    self.catalog.channels.get(&(base, address)).ok_or_else(
+                                        || {
+                                            invalid(format!(
+                                                "metadata missing channel at {base}:{address:08x}"
+                                            ))
+                                        },
+                                    )?;
+                                let slot = resolved_setup.next_slot;
+                                resolved_setup.next_slot += 1;
+                                entries.push(ResolvedEntry {
+                                    base,
+                                    address,
+                                    data_type: definition.data_type,
+                                    display_scale: definition.display_scale,
+                                    display_offset: definition.display_offset,
+                                    is_traction_aim: definition.name.starts_with("Traction Aim"),
+                                    definition,
+                                    slot,
+                                });
+                            }
+                            resolved_setup.groups[usize::from(group_index)] = Some(ResolvedGroup {
+                                words: raw_group.words,
+                                frequency_hz: frequency,
+                                entries,
+                            });
+                            resolved_setup.groups[usize::from(group_index)]
+                                .as_ref()
+                                .unwrap()
+                        }
+                    };
+                    if group.words > self.samples_left {
+                        return Err(invalid("telemetry sample limit exceeded"));
+                    }
+                    self.samples_left -= group.words;
+                    if state.current_slots.len() < resolved_setup.next_slot {
+                        state
+                            .current_slots
+                            .resize_with(resolved_setup.next_slot, || None);
+                    }
+                    let frequency = group.frequency_hz;
+                    let sample_bytes = &packet.payload[4..body];
+                    for (entry, raw_bytes) in group.entries.iter().zip(sample_bytes.chunks_exact(4))
+                    {
+                        let raw = u32::from_be_bytes([
+                            raw_bytes[0],
+                            raw_bytes[1],
+                            raw_bytes[2],
+                            raw_bytes[3],
+                        ]);
+                        let value = match entry.data_type {
+                            ValueType::F32 => {
+                                let raw_f32 = f32::from_bits(raw);
+                                // Mask non-finite IEEE-754 floats and M1 Traction Aim
+                                // inactive sentinels (observed as FLT_MAX * target_ratio,
+                                // e.g. 0x7d8f_5c28 for 7% and 0x7e19_9999 for 15%).
+                                if !raw_f32.is_finite()
+                                    || (entry.is_traction_aim && raw_f32.abs() >= 1e35)
+                                {
+                                    f64::NAN
+                                } else {
+                                    f64::from(raw_f32)
+                                }
+                            }
+                            ValueType::U32 => raw as f64,
+                            ValueType::I32 | ValueType::Enum => raw as i32 as f64,
+                            ValueType::I32E7 => (raw as i32 as f64) / 1e7,
+                        };
+                        let value = value * entry.display_scale + entry.display_offset;
+                        let channel = match &mut state.current_slots[entry.slot] {
+                            Some(channel) => channel,
+                            slot @ None => {
+                                self.total_channels = self
+                                    .total_channels
+                                    .checked_add(1)
+                                    .ok_or_else(|| invalid("telemetry channel count overflow"))?;
+                                if self.total_channels > self.limits.max_channels {
+                                    return Err(invalid("telemetry channel limit exceeded"));
+                                }
+                                self.channel_text_bytes = self
+                                    .channel_text_bytes
+                                    .checked_add(
+                                        entry.definition.name.len() + entry.definition.unit.len(),
+                                    )
+                                    .filter(|total| *total <= MAX_CHANNEL_TEXT_BYTES)
+                                    .ok_or_else(|| {
+                                        invalid("telemetry channel metadata text limit exceeded")
+                                    })?;
+                                state.has_active_channels = true;
+                                slot.insert(TelemetryChannel {
+                                    data_type: entry.data_type,
+                                    base: entry.base,
+                                    address: entry.address,
+                                    name: entry.definition.name.clone(),
+                                    unit: entry.definition.unit.clone(),
+                                    enum_labels: Arc::clone(&entry.definition.enum_labels),
+                                    display_decimals: entry.definition.display_decimals.min(9),
+                                    frequency_hz: frequency,
+                                    samples: Vec::new(),
+                                })
+                            }
+                        };
+                        if channel.frequency_hz != frequency {
+                            return Err(invalid(
+                                "channel appears at conflicting logging frequencies",
+                            ));
+                        }
+                        if channel
+                            .samples
+                            .last()
+                            .is_some_and(|prev| time_seconds <= prev.time_seconds)
+                        {
+                            return Err(invalid("channel timestamp is not strictly increasing"));
+                        }
+                        channel.samples.push(TimestampedSample {
+                            time_seconds,
+                            value,
+                            source_word: raw,
+                        });
+                    }
+                }
+                _ => return Err(unsupported(packet)),
+            }
+        }
+        if sector_id.is_none() {
+            return Err(invalid("logging sector identifier is missing"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(self) -> Result<(DecodedTelemetry, [usize; 8], Vec<u8>), TelemetryError> {
+        let mut systems = Vec::new();
+        let mut skipped = [0; 8];
+        let mut undecodable_partial = Vec::new();
+        for (system_id, mut state) in self.states {
+            state.flush();
+            skipped[usize::from(system_id)] = state.leading_packets_skipped;
+            if !state.segments.is_empty() {
+                systems.push(DecodedSystem {
+                    system_id,
+                    segments: state.segments,
+                });
+            } else if state.leading_packets_skipped != 0 {
+                undecodable_partial.push(system_id);
+            }
+        }
+        if systems.is_empty()
+            && let Some(&system_id) = undecodable_partial.first()
+        {
+            return Err(invalid(format!(
+                "logging system {} has numeric packets but no decodable setup and timestamp context",
+                system_id + 1
+            )));
+        }
+        Ok((
+            DecodedTelemetry {
+                systems,
+                clock_hz: self.clock_hz,
+                used_default_clock: self.catalog.sys_clock_hz.is_none(),
+            },
+            skipped,
+            undecodable_partial,
+        ))
     }
 }
 
@@ -367,267 +784,21 @@ pub(super) fn decode_stream_with_capture_start(
     allow_mid_stream_start: bool,
 ) -> Result<(DecodedTelemetry, [usize; 8], Vec<u8>), TelemetryError> {
     kind(record, STREAM)?;
-    let clock_hz = catalog.sys_clock_hz.unwrap_or(125_000_000.0);
-    if !clock_hz.is_finite() || clock_hz <= 0.0 {
-        return Err(invalid("invalid logging clock frequency"));
-    }
-    let mut budget = Budget {
-        left: limits.max_records,
-    };
-    budget.take()?;
+    let mut decoder = StreamDecoder::new(setups, catalog, limits, allow_mid_stream_start)?;
     let mut sectors = Vec::new();
-    for item in MoRecordIter::new(record.payload, budget.left) {
+    for item in MoRecordIter::new(record.payload, decoder.budget.left) {
         let item = item.map_err(|e| invalid(e.to_string()))?;
-        budget.take()?;
+        decoder.budget.take()?;
         if sectors.len() >= limits.max_sectors {
             return Err(invalid("telemetry sector limit exceeded"));
         }
         sectors.push(item);
     }
-    let mut states: BTreeMap<u8, SystemState> = BTreeMap::new();
-    let mut samples_left = limits.max_samples;
-    let mut total_channels = 0usize;
-    let mut channel_text_bytes = 0usize;
-    let mut sector_ids = BTreeSet::new();
+    decoder.sectors_seen = sectors.len();
     for sector in sectors.into_iter().rev() {
-        kind(sector, SECTOR)?;
-        let system = sector.header.flags;
-        if system >= 8 {
-            return Err(invalid("logging sector system must be in 0..8"));
-        }
-        let state = states.entry(system).or_default();
-        let mut sector_id = None;
-        for packet in children(sector, &mut budget)? {
-            plain(packet)?;
-            match packet.header.record_type {
-                SECTOR_ID => {
-                    if packet.payload.len() != 4 || sector_id.is_some() {
-                        return Err(invalid("invalid or duplicate sector identifier"));
-                    }
-                    let id = word(packet.payload, 0)?;
-                    if !sector_ids.insert((system, id)) {
-                        return Err(invalid("duplicate logging sector identifier"));
-                    }
-                    sector_id = Some(id);
-                }
-                POWER_ON => {
-                    if !packet.payload.is_empty() {
-                        return Err(invalid("invalid power-on record length"));
-                    }
-                    state.flush();
-                    state.synchronized = true;
-                    state.high = None;
-                    state.setup = None;
-                }
-                FIRMWARE_STARTED => {
-                    if !packet.payload.is_empty() {
-                        return Err(invalid("invalid firmware-start record length"));
-                    }
-                    // A soft/watchdog reset can restart the ECU clock without
-                    // a preceding power-on record.
-                    if state.previous.is_some() || !state.current.is_empty() {
-                        state.flush();
-                        state.synchronized = true;
-                        state.high = None;
-                        state.setup = None;
-                    }
-                }
-                SETUP_ID => {
-                    let guid: [u8; 16] = packet
-                        .payload
-                        .try_into()
-                        .map_err(|_| invalid("invalid logging configuration GUID"))?;
-                    if !setups.configurations.contains_key(&(system, guid)) {
-                        return Err(invalid("logged data has no matching logging configuration"));
-                    }
-                    if state.setup.is_some_and(|old| old != guid) {
-                        state.flush();
-                    }
-                    state.setup = Some(guid);
-                }
-                TIMING => {
-                    if packet.payload.len() != 4 {
-                        return Err(invalid("invalid high-timing record length"));
-                    }
-                    state.high = Some(word(packet.payload, 0)?);
-                }
-                SYSINFO => {
-                    if packet.payload.len() < 4 {
-                        return Err(invalid("truncated system-information packet"));
-                    }
-                    // Debug text carries its own low timestamp but no samples.
-                }
-                VALUES => {
-                    if packet.payload.len() < 8 || packet.payload.len() % 4 != 0 {
-                        return Err(invalid("invalid logging values packet length"));
-                    }
-                    let body = packet.payload.len() - 4;
-                    if crc32fast::hash(&packet.payload[..body]) != word(packet.payload, body)? {
-                        return Err(invalid("logging values packet CRC mismatch"));
-                    }
-                    // A circular buffer can begin mid-recording even when all
-                    // planned sectors were downloaded. CRC-check these packets
-                    // but wait for explicit setup and clock markers to decode.
-                    if allow_mid_stream_start
-                        && !state.synchronized
-                        && (state.setup.is_none() || state.high.is_none())
-                    {
-                        state.leading_packets_skipped += 1;
-                        continue;
-                    }
-                    state.synchronized = true;
-                    let guid = state
-                        .setup
-                        .ok_or_else(|| invalid("numeric packet precedes logging configuration"))?;
-                    let setup = &setups.configurations[&(system, guid)];
-                    let group = setup.groups.get(&packet.header.flags).ok_or_else(|| {
-                        invalid("numeric packet has no matching packet configuration")
-                    })?;
-                    if (packet.payload.len() - 8) / 4 != group.words {
-                        return Err(invalid(
-                            "numeric packet word count differs from configuration",
-                        ));
-                    }
-                    let high = state
-                        .high
-                        .ok_or_else(|| invalid("numeric packet precedes high-timing marker"))?;
-                    let ticks = (u64::from(high) << 32) | u64::from(word(packet.payload, 0)?);
-                    if state.previous.is_some_and(|previous| ticks < previous) {
-                        return Err(invalid(
-                            "logging clock moved backwards without a power-on marker",
-                        ));
-                    }
-                    state.previous = Some(ticks);
-                    let anchor = *state.anchor.get_or_insert(ticks);
-                    let time_seconds = (ticks - anchor) as f64 / clock_hz;
-                    if !time_seconds.is_finite() {
-                        return Err(invalid("logging timestamp exceeds numeric range"));
-                    }
-                    let frequency = *catalog
-                        .events
-                        .get(&u32::from(packet.header.flags))
-                        .ok_or_else(|| {
-                            invalid("logging packet scheduler event is missing from metadata")
-                        })?;
-                    if !frequency.is_finite() || frequency <= 0.0 {
-                        return Err(invalid("invalid logging scheduler frequency"));
-                    }
-                    if group.words > samples_left {
-                        return Err(invalid("telemetry sample limit exceeded"));
-                    }
-                    samples_left -= group.words;
-                    for (i, &(base, address)) in group.entries.iter().enumerate() {
-                        let definition =
-                            catalog.channels.get(&(base, address)).ok_or_else(|| {
-                                invalid(format!("metadata missing channel at {base}:{address:08x}"))
-                            })?;
-                        let raw = word(packet.payload, 4 + 4 * i)?;
-                        let value = match definition.data_type {
-                            ValueType::F32 => {
-                                let raw_f32 = f32::from_bits(raw);
-                                // Mask non-finite IEEE-754 floats and M1 Traction Aim
-                                // inactive sentinels (observed as FLT_MAX * target_ratio,
-                                // e.g. 0x7d8f_5c28 for 7% and 0x7e19_9999 for 15%).
-                                if !raw_f32.is_finite()
-                                    || (definition.name.starts_with("Traction Aim")
-                                        && raw_f32.abs() >= 1e35)
-                                {
-                                    f64::NAN
-                                } else {
-                                    f64::from(raw_f32)
-                                }
-                            }
-                            ValueType::U32 => raw as f64,
-                            ValueType::I32 | ValueType::Enum => raw as i32 as f64,
-                            ValueType::I32E7 => (raw as i32 as f64) / 1e7,
-                        };
-                        let value = value * definition.display_scale + definition.display_offset;
-                        let channel = match state.current.entry((base, address)) {
-                            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                            std::collections::btree_map::Entry::Vacant(entry) => {
-                                total_channels = total_channels
-                                    .checked_add(1)
-                                    .ok_or_else(|| invalid("telemetry channel count overflow"))?;
-                                if total_channels > limits.max_channels {
-                                    return Err(invalid("telemetry channel limit exceeded"));
-                                }
-                                channel_text_bytes = channel_text_bytes
-                                    .checked_add(definition.name.len() + definition.unit.len())
-                                    .filter(|total| *total <= MAX_CHANNEL_TEXT_BYTES)
-                                    .ok_or_else(|| {
-                                        invalid("telemetry channel metadata text limit exceeded")
-                                    })?;
-                                entry.insert(TelemetryChannel {
-                                    data_type: definition.data_type,
-                                    base,
-                                    address,
-                                    name: definition.name.clone(),
-                                    unit: definition.unit.clone(),
-                                    enum_labels: Arc::clone(&definition.enum_labels),
-                                    display_decimals: definition.display_decimals.min(9),
-                                    frequency_hz: frequency,
-                                    samples: Vec::new(),
-                                })
-                            }
-                        };
-                        if channel.frequency_hz != frequency {
-                            return Err(invalid(
-                                "channel appears at conflicting logging frequencies",
-                            ));
-                        }
-                        if channel
-                            .samples
-                            .last()
-                            .is_some_and(|prev| time_seconds <= prev.time_seconds)
-                        {
-                            return Err(invalid("channel timestamp is not strictly increasing"));
-                        }
-                        channel.samples.push(TimestampedSample {
-                            time_seconds,
-                            value,
-                            source_word: raw,
-                        });
-                    }
-                }
-                _ => return Err(unsupported(packet)),
-            }
-        }
-        if sector_id.is_none() {
-            return Err(invalid("logging sector identifier is missing"));
-        }
+        decoder.process_sector(sector)?;
     }
-    let mut systems = Vec::new();
-    let mut skipped = [0; 8];
-    let mut undecodable_partial = Vec::new();
-    for (system_id, mut state) in states {
-        state.flush();
-        skipped[usize::from(system_id)] = state.leading_packets_skipped;
-        if !state.segments.is_empty() {
-            systems.push(DecodedSystem {
-                system_id,
-                segments: state.segments,
-            });
-        } else if state.leading_packets_skipped != 0 {
-            undecodable_partial.push(system_id);
-        }
-    }
-    if systems.is_empty()
-        && let Some(&system_id) = undecodable_partial.first()
-    {
-        return Err(invalid(format!(
-            "logging system {} has numeric packets but no decodable setup and timestamp context",
-            system_id + 1
-        )));
-    }
-    Ok((
-        DecodedTelemetry {
-            systems,
-            clock_hz,
-            used_default_clock: catalog.sys_clock_hz.is_none(),
-        },
-        skipped,
-        undecodable_partial,
-    ))
+    decoder.finish()
 }
 
 #[cfg(test)]

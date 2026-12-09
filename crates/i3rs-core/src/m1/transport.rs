@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 
 use super::log_image::{LogImageError, MO_HEADER_SIZE, MoRecordHeader};
 use super::xcp::{
-    AddressGranularity, ByteOrder, ConnectReply, DISCONNECT_REQUEST, FrameError, ReplyError,
-    RequestCounter, check_reply, connect_request, decode_datagram, encode_frame, set_mta_request,
-    upload_request,
+    AddressGranularity, ByteOrder, ConnectReply, DISCONNECT_REQUEST, FrameError, FrameSpan,
+    HEADER_LENGTH, ReplyError, RequestCounter, check_reply, connect_request, decode_datagram_spans,
+    encode_frame, encode_frame_into, set_mta_request, upload_request,
 };
 
 #[path = "transport/fast_upload.rs"]
@@ -68,6 +68,10 @@ pub struct XcpClient {
     socket: UdpSocket,
     counter: RequestCounter,
     datagram: Box<[u8]>,
+    frame_spans: Vec<FrameSpan>,
+    fast_upload_seen: Vec<u32>,
+    fast_upload_generation: u32,
+    receive_buffer_bytes: Option<usize>,
     read_timeout: Duration,
     timeout: Duration,
     cancellation: CancellationToken,
@@ -106,15 +110,19 @@ impl XcpClient {
             SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
         };
         let socket = UdpSocket::bind(bind_address)?;
-        set_receive_buffer_size(&socket, 2 * 1024 * 1024);
+        let receive_buffer_bytes = set_receive_buffer_size(&socket);
         socket.connect(endpoint)?;
-        let poll_timeout = timeout.min(CANCELLATION_POLL);
+        let poll_timeout = quantize_read_timeout(timeout.min(CANCELLATION_POLL));
         socket.set_write_timeout(Some(poll_timeout))?;
         socket.set_read_timeout(Some(poll_timeout))?;
         Ok(Self {
             socket,
             counter: RequestCounter::default(),
             datagram: vec![0; DATAGRAM_CAPACITY].into_boxed_slice(),
+            frame_spans: Vec::with_capacity(16),
+            fast_upload_seen: Vec::new(),
+            fast_upload_generation: 0,
+            receive_buffer_bytes,
             read_timeout: poll_timeout,
             timeout,
             cancellation,
@@ -125,8 +133,9 @@ impl XcpClient {
     }
 
     pub(crate) fn negotiate(&mut self) -> Result<(), XcpError> {
-        let payload = self.exchange(&connect_request(0))?;
-        let reply = match ConnectReply::parse(&payload) {
+        let (start, end) = self.exchange(&connect_request(0))?;
+        let payload = &self.datagram[start..end];
+        let reply = match ConnectReply::parse(payload) {
             Ok(reply) => reply,
             Err(error) => return self.poison(XcpError::Reply(error)),
         };
@@ -139,6 +148,7 @@ impl XcpClient {
             max_dto: reply.max_dto,
             extension: reply.extension.to_vec(),
         };
+        let payload_len = payload.len();
         let granularity = parameters.address_granularity.bytes();
         if parameters.max_cto < 8 || upload_capacity(&parameters) == 0 {
             return self.poison(XcpError::InvalidMaxCto {
@@ -146,10 +156,10 @@ impl XcpClient {
                 granularity,
             });
         }
-        if payload.len() > usize::from(parameters.max_cto) {
+        if payload_len > usize::from(parameters.max_cto) {
             return self.poison(XcpError::ReplyTooLarge {
                 maximum: usize::from(parameters.max_cto),
-                actual: payload.len(),
+                actual: payload_len,
             });
         }
         self.parameters = Some(parameters);
@@ -167,6 +177,10 @@ impl XcpClient {
 
     pub(crate) fn requested_upload_bytes(&self) -> u64 {
         self.requested_upload_bytes
+    }
+
+    pub(crate) fn receive_buffer_bytes(&self) -> Option<usize> {
+        self.receive_buffer_bytes
     }
 
     /// End this session before a reconnect, retaining the socket/port to
@@ -224,8 +238,12 @@ impl XcpClient {
         max_bytes: usize,
         fast: bool,
     ) -> Result<Vec<u8>, XcpError> {
-        let mut bytes = self.read_memory(extension, address, MO_HEADER_SIZE, max_bytes)?;
-        let header = match MoRecordHeader::parse(&bytes) {
+        self.ensure_ready()?;
+        self.validate_read(address, MO_HEADER_SIZE, max_bytes)?;
+        self.set_mta(extension, address)?;
+        let mut header_bytes = [0u8; MO_HEADER_SIZE];
+        self.upload_exact_slice(&mut header_bytes)?;
+        let header = match MoRecordHeader::parse(&header_bytes) {
             Ok(header) => header,
             Err(error) => return self.poison(XcpError::InvalidRecord(error)),
         };
@@ -239,9 +257,11 @@ impl XcpClient {
         if let Err(error) = self.validate_read(address, total_length, max_bytes) {
             return self.poison(error);
         }
-        if bytes.try_reserve_exact(payload_length).is_err() {
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(total_length).is_err() {
             return self.poison(XcpError::AllocationFailed);
         }
+        bytes.extend_from_slice(&header_bytes);
         if fast && self.can_fast_upload(payload_length) {
             let result = self.fast_upload_exact(payload_length, &mut bytes);
             if let Err(error) = result {
@@ -261,7 +281,7 @@ impl XcpClient {
         }
         self.ensure_ready()?;
         let reply = self.exchange(&DISCONNECT_REQUEST)?;
-        self.check_ack(&reply)?;
+        self.check_ack(reply)?;
         self.state = ClientState::Disconnected;
         Ok(())
     }
@@ -290,18 +310,53 @@ impl XcpClient {
             extension,
             address,
         ))?;
-        self.check_ack(&reply)
+        self.check_ack(reply)
     }
 
-    fn check_ack(&mut self, reply: &[u8]) -> Result<(), XcpError> {
+    fn check_ack(&mut self, (start, end): (usize, usize)) -> Result<(), XcpError> {
+        let reply = &self.datagram[start..end];
         if reply == [0xff] || reply == [0xfe, 0] {
             Ok(())
         } else {
+            let actual = reply.len();
             self.poison(XcpError::UnexpectedReplyLength {
                 expected: 1,
-                actual: reply.len(),
+                actual,
             })
         }
+    }
+
+    fn upload_exact_slice(&mut self, mut dest: &mut [u8]) -> Result<(), XcpError> {
+        let granularity = self.parameters().address_granularity.bytes();
+        let max_units = upload_capacity(self.parameters());
+        while !dest.is_empty() {
+            let units = max_units
+                .min(dest.len() / granularity)
+                .min(usize::from(u8::MAX));
+            if units == 0 {
+                return self.poison(XcpError::UnalignedRead {
+                    address: 0,
+                    length: dest.len(),
+                    granularity,
+                });
+            }
+            let chunk = units * granularity;
+            self.requested_upload_bytes = self.requested_upload_bytes.saturating_add(chunk as u64);
+            let (start, end) = self.exchange(&upload_request(units as u8))?;
+            let reply = &self.datagram[start..end];
+            if reply.first() != Some(&0xff) {
+                let marker = reply.first().copied().unwrap_or(0);
+                return self.poison(XcpError::Reply(ReplyError::UnexpectedPacket { marker }));
+            }
+            let expected = granularity + chunk;
+            if reply.len() != expected {
+                let actual = reply.len();
+                return self.poison(XcpError::UnexpectedReplyLength { expected, actual });
+            }
+            dest[..chunk].copy_from_slice(&reply[granularity..]);
+            dest = &mut dest[chunk..];
+        }
+        Ok(())
     }
 
     fn upload_exact(&mut self, length: usize, bytes: &mut Vec<u8>) -> Result<(), XcpError> {
@@ -323,18 +378,16 @@ impl XcpClient {
             // Charge requested data even if its reply is lost. A retry at a
             // higher level must not reset the capture's transfer budget.
             self.requested_upload_bytes = self.requested_upload_bytes.saturating_add(chunk as u64);
-            let reply = self.exchange(&upload_request(units as u8))?;
+            let (start, end) = self.exchange(&upload_request(units as u8))?;
+            let reply = &self.datagram[start..end];
             if reply.first() != Some(&0xff) {
-                return self.poison(XcpError::Reply(ReplyError::UnexpectedPacket {
-                    marker: reply.first().copied().unwrap_or(0),
-                }));
+                let marker = reply.first().copied().unwrap_or(0);
+                return self.poison(XcpError::Reply(ReplyError::UnexpectedPacket { marker }));
             }
             let expected = granularity + chunk;
             if reply.len() != expected {
-                return self.poison(XcpError::UnexpectedReplyLength {
-                    expected,
-                    actual: reply.len(),
-                });
+                let actual = reply.len();
+                return self.poison(XcpError::UnexpectedReplyLength { expected, actual });
             }
             bytes.extend_from_slice(&reply[granularity..]);
             remaining -= chunk;
@@ -359,7 +412,7 @@ impl XcpClient {
         Err(error)
     }
 
-    fn exchange(&mut self, payload: &[u8]) -> Result<Vec<u8>, XcpError> {
+    fn exchange(&mut self, payload: &[u8]) -> Result<(usize, usize), XcpError> {
         self.ensure_ready()?;
         let result = self.exchange_inner(payload);
         if result.is_err() {
@@ -368,14 +421,21 @@ impl XcpClient {
         result
     }
 
-    fn exchange_inner(&mut self, payload: &[u8]) -> Result<Vec<u8>, XcpError> {
+    fn exchange_inner(&mut self, payload: &[u8]) -> Result<(usize, usize), XcpError> {
         let (counter, deadline) = self.send_command(payload)?;
         loop {
             let length = self.receive_datagram(deadline)?;
-            let frames = decode_datagram(&self.datagram[..length])?;
+            decode_datagram_spans(&self.datagram[..length], &mut self.frame_spans)?;
             let mut matched = None;
-            for frame in frames {
-                let Some(marker) = frame.payload.first() else {
+            for &span in &self.frame_spans {
+                // Ignore frames belonging to earlier or unrelated counters before
+                // inspecting reply markers, so stale/async zero-length envelopes
+                // cannot falsely poison the active command.
+                if span.counter != counter {
+                    continue;
+                }
+                let frame_payload = &self.datagram[span.start..span.end];
+                let Some(marker) = frame_payload.first() else {
                     return Err(XcpError::Reply(ReplyError::Truncated {
                         minimum: 1,
                         actual: 0,
@@ -387,16 +447,15 @@ impl XcpClient {
                 if !matches!(marker, 0xff | 0xfe) {
                     continue;
                 }
-                if frame.counter == counter {
-                    if matched.is_some() {
-                        return Err(XcpError::DuplicateReply { counter });
-                    }
-                    matched = Some(frame.payload);
+                if matched.is_some() {
+                    return Err(XcpError::DuplicateReply { counter });
                 }
+                matched = Some((span.start, span.end));
             }
-            let Some(reply) = matched else {
+            let Some((start, end)) = matched else {
                 continue;
             };
+            let reply = &self.datagram[start..end];
             if let Some(parameters) = &self.parameters {
                 let maximum = usize::from(parameters.max_cto);
                 if reply.len() > maximum {
@@ -420,7 +479,7 @@ impl XcpClient {
                 }
                 Err(error) => return Err(error.into()),
             }
-            return Ok(reply.to_vec());
+            return Ok((start, end));
         }
     }
     fn send_command(&mut self, payload: &[u8]) -> Result<(u16, Instant), XcpError> {
@@ -429,12 +488,20 @@ impl XcpClient {
             .checked_add(self.timeout)
             .ok_or(XcpError::InvalidTimeout)?;
         let counter = self.counter.advance();
-        let request = encode_frame(counter, payload)?;
+        let mut stack = [0u8; 64];
+        let heap;
+        let request: &[u8] = if HEADER_LENGTH + payload.len() <= stack.len() {
+            let written = encode_frame_into(counter, payload, &mut stack)?;
+            &stack[..written]
+        } else {
+            heap = encode_frame(counter, payload)?;
+            &heap
+        };
         loop {
             if self.cancellation.is_cancelled() {
                 return Err(XcpError::Cancelled);
             }
-            match self.socket.send(&request) {
+            match self.socket.send(request) {
                 Ok(sent) if sent == request.len() => return Ok((counter, deadline)),
                 Ok(_) => return Err(XcpError::PartialDatagramSend),
                 Err(error)
@@ -464,7 +531,7 @@ impl XcpClient {
             if remaining.is_zero() {
                 return Err(XcpError::Timeout);
             }
-            let read_timeout = remaining.min(CANCELLATION_POLL);
+            let read_timeout = quantize_read_timeout(remaining.min(CANCELLATION_POLL));
             if read_timeout != self.read_timeout {
                 self.socket.set_read_timeout(Some(read_timeout))?;
                 self.read_timeout = read_timeout;
@@ -548,7 +615,14 @@ impl fmt::Display for XcpError {
             Self::Frame(error) => write!(f, "Invalid XCP frame: {error}"),
             Self::Reply(error) => write!(f, "Invalid XCP reply: {error}"),
             Self::CommandRejected { command, code } => {
-                write!(f, "ECU rejected XCP {command} with error 0x{code:02x}")
+                if let Some(name) = xcp_error_name(*code) {
+                    write!(
+                        f,
+                        "ECU rejected XCP {command} with error 0x{code:02x} ({name})"
+                    )
+                } else {
+                    write!(f, "ECU rejected XCP {command} with error 0x{code:02x}")
+                }
             }
             Self::InvalidFastUpload(reason) => write!(f, "Invalid M1 Fast Upload reply: {reason}"),
             Self::InvalidRecord(error) => write!(f, "Invalid Mo record: {error}"),
@@ -655,23 +729,50 @@ fn validate_endpoint(endpoint: SocketAddr) -> Result<(), XcpError> {
     Ok(())
 }
 
-/// Best-effort SO_RCVBUF increase so multi-packet Fast Upload bursts do not
-/// overflow small default OS UDP receive buffers (e.g. 64 KiB on Windows).
-fn set_receive_buffer_size(socket: &UdpSocket, bytes: usize) {
-    let size = i32::try_from(bytes).unwrap_or(i32::MAX);
+/// Best-effort SO_RCVBUF increase with step-down fallback so multi-packet
+/// Fast Upload bursts do not overflow default OS UDP receive buffers (e.g.
+/// 64 KiB on Windows) or fail completely on BSD/macOS if a single large request
+/// exceeds `kern.ipc.maxsockbuf`.
+fn set_receive_buffer_size(socket: &UdpSocket) -> Option<usize> {
+    const CANDIDATES: [i32; 5] = [
+        4 * 1024 * 1024,
+        2 * 1024 * 1024,
+        1024 * 1024,
+        512 * 1024,
+        256 * 1024,
+    ];
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
-        // SAFETY: `socket` is a live UDP descriptor and `size` is a valid c_int.
-        let _ = unsafe {
-            libc::setsockopt(
-                socket.as_raw_fd(),
+        let fd = socket.as_raw_fd();
+        for size in CANDIDATES {
+            // SAFETY: `fd` is a live UDP descriptor and `size` is a valid c_int.
+            let rc = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    (&raw const size).cast(),
+                    std::mem::size_of::<i32>() as libc::socklen_t,
+                )
+            };
+            if rc == 0 {
+                break;
+            }
+        }
+        let mut actual: i32 = 0;
+        let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
+        // SAFETY: `fd` is a live UDP descriptor and `actual`/`len` are valid out-params.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
                 libc::SOL_SOCKET,
                 libc::SO_RCVBUF,
-                (&raw const size).cast(),
-                std::mem::size_of::<i32>() as libc::socklen_t,
+                (&raw mut actual).cast(),
+                &raw mut len,
             )
         };
+        (rc == 0 && actual > 0).then_some(actual as usize)
     }
     #[cfg(windows)]
     {
@@ -687,20 +788,77 @@ fn set_receive_buffer_size(socket: &UdpSocket, bytes: usize) {
                 optval: *const u8,
                 optlen: i32,
             ) -> i32;
+            fn getsockopt(
+                s: usize,
+                level: i32,
+                optname: i32,
+                optval: *mut u8,
+                optlen: *mut i32,
+            ) -> i32;
         }
-        // SAFETY: `socket` is a live Winsock UDP socket and `size` is a valid 4-byte int.
-        let _ = unsafe {
-            setsockopt(
-                socket.as_raw_socket() as usize,
+        let raw = socket.as_raw_socket() as usize;
+        for size in CANDIDATES {
+            // SAFETY: `raw` is a live Winsock UDP socket and `size` is a valid 4-byte int.
+            let rc = unsafe {
+                setsockopt(
+                    raw,
+                    SOL_SOCKET,
+                    SO_RCVBUF,
+                    (&raw const size).cast(),
+                    std::mem::size_of::<i32>() as i32,
+                )
+            };
+            if rc == 0 {
+                break;
+            }
+        }
+        let mut actual: i32 = 0;
+        let mut len = std::mem::size_of::<i32>() as i32;
+        // SAFETY: `raw` is a live Winsock UDP socket and `actual`/`len` are valid out-params.
+        let rc = unsafe {
+            getsockopt(
+                raw,
                 SOL_SOCKET,
                 SO_RCVBUF,
-                (&raw const size).cast(),
-                std::mem::size_of::<i32>() as i32,
+                (&raw mut actual).cast(),
+                &raw mut len,
             )
         };
+        (rc == 0 && actual > 0).then_some(actual as usize)
     }
     #[cfg(not(any(unix, windows)))]
-    let _ = (socket, size);
+    {
+        let _ = (socket, CANDIDATES);
+        None
+    }
+}
+
+fn quantize_read_timeout(duration: Duration) -> Duration {
+    let millis = duration.as_millis().clamp(1, u128::from(u64::MAX)) as u64;
+    Duration::from_millis(millis)
+}
+
+fn xcp_error_name(code: u8) -> Option<&'static str> {
+    Some(match code {
+        0x10 => "ERR_CMD_BUSY",
+        0x11 => "ERR_DAQ_ACTIVE",
+        0x12 => "ERR_PGM_ACTIVE",
+        0x20 => "ERR_CMD_UNKNOWN",
+        0x21 => "ERR_CMD_SYNTAX",
+        0x22 => "ERR_OUT_OF_RANGE",
+        0x23 => "ERR_WRITE_PROTECTED",
+        0x24 => "ERR_ACCESS_DENIED",
+        0x25 => "ERR_ACCESS_LOCKED",
+        0x26 => "ERR_PAGE_NOT_VALID",
+        0x27 => "ERR_MODE_NOT_VALID",
+        0x28 => "ERR_SEGMENT_NOT_VALID",
+        0x29 => "ERR_SEQUENCE",
+        0x2a => "ERR_DAQ_CONFIG",
+        0x30 => "ERR_MEMORY_OVERFLOW",
+        0x31 => "ERR_GENERIC",
+        0x32 => "ERR_VERIFY",
+        _ => return None,
+    })
 }
 
 fn classify_io(error: io::Error) -> XcpError {
@@ -727,6 +885,7 @@ fn upload_capacity(parameters: &NegotiatedParameters) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use super::super::xcp::decode_datagram;
     use super::*;
     use std::sync::mpsc;
     use std::thread::{self, JoinHandle};
@@ -1185,5 +1344,122 @@ mod tests {
         assert!(!client.is_poisoned());
         client.disconnect().unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn stale_empty_frame_does_not_poison_session_but_matching_empty_frame_does() {
+        let (endpoint, server) = mock(0, 64, |socket, peer| {
+            let (counter, command, _) = receive(&socket, Some(peer));
+            assert_eq!(
+                command,
+                set_mta_request(ByteOrder::LittleEndian, 0x26, 0x10062)
+            );
+            // A stale zero-length frame with a mismatched counter must be ignored.
+            let mut mixed = encode_frame(counter.wrapping_sub(1), &[]).unwrap();
+            mixed.extend_from_slice(&encode_frame(counter, &[0xff]).unwrap());
+            socket.send_to(&mixed, peer).unwrap();
+
+            // A zero-length frame whose counter DOES match our command must still error and poison.
+            let (counter, command, _) = receive(&socket, Some(peer));
+            assert_eq!(command, upload_request(2));
+            respond(&socket, peer, counter, &[]);
+            let (_, next, _) = receive(&socket, Some(peer));
+            assert_eq!(next, [0xfe]);
+        });
+        let mut client = client(endpoint);
+        assert!(matches!(
+            client.read_memory(0x26, 0x10062, 2, 2),
+            Err(XcpError::Reply(ReplyError::Truncated {
+                minimum: 1,
+                actual: 0
+            }))
+        ));
+        assert!(client.is_poisoned());
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn fast_upload_supports_records_over_512_kib_and_formats_error_names() {
+        // 600 KiB payload exceeds the previous 512 KiB Fast Upload ceiling.
+        let payload_len = 600 * 1024;
+        let payload: Vec<u8> = (0..payload_len)
+            .map(|index| ((index * 31 + 7) & 0xff) as u8)
+            .collect();
+        let expected_payload = payload.clone();
+        let max_dto: u16 = 1024;
+        let width = usize::from(max_dto) - 4;
+        let (endpoint, server) = {
+            let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let endpoint = socket.local_addr().unwrap();
+            let handle = thread::spawn(move || {
+                let (counter, command, peer) = receive(&socket, None);
+                assert_eq!(command, connect_request(0));
+                let dto = max_dto.to_le_bytes();
+                respond(
+                    &socket,
+                    peer,
+                    counter,
+                    &[0xff, 5, 0, 64, dto[0], dto[1], 1, 1],
+                );
+                let (counter, command, _) = receive(&socket, Some(peer));
+                assert_eq!(command, set_mta_request(ByteOrder::LittleEndian, 0x2a, 0));
+                respond(&socket, peer, counter, &[0xff]);
+                let (counter, command, _) = receive(&socket, Some(peer));
+                assert_eq!(command, upload_request(12));
+                let mut header = vec![0xff];
+                header.extend_from_slice(b"Mo\0\0");
+                header.extend_from_slice(&0x0200_0046u32.to_be_bytes());
+                header.extend_from_slice(&(payload_len as u32).to_be_bytes());
+                respond(&socket, peer, counter, &header);
+
+                let (counter, command, _) = receive(&socket, Some(peer));
+                assert_eq!(command[0], 0xf1);
+                assert_eq!(command[1], 0xff);
+                let requested = u32::from_le_bytes(command[4..8].try_into().unwrap()) as usize;
+                assert_eq!(requested, payload_len);
+                for (chunk_index, chunk) in (0_u16..).zip(payload.chunks(width)) {
+                    let mut reply = Vec::with_capacity(4 + chunk.len());
+                    reply.extend_from_slice(&[0xff, 0]);
+                    reply.extend_from_slice(&chunk_index.to_le_bytes());
+                    reply.extend_from_slice(chunk);
+                    respond(&socket, peer, counter, &reply);
+                }
+                acknowledge(&socket, peer, &[0xfe]);
+            });
+            (endpoint, handle)
+        };
+        let mut client = client(endpoint);
+        #[cfg(any(unix, windows))]
+        assert!(client.receive_buffer_bytes().is_some_and(|n| n > 0));
+        let record = client
+            .read_record_with_upload(0x2a, 0, payload_len + 12, true)
+            .unwrap();
+        assert_eq!(record.len(), payload_len + 12);
+        assert_eq!(&record[12..], expected_payload.as_slice());
+        client.disconnect().unwrap();
+        server.join().unwrap();
+
+        let busy = XcpError::CommandRejected {
+            command: "UPLOAD",
+            code: 0x10,
+        }
+        .to_string();
+        assert!(busy.contains("0x10") && busy.contains("ERR_CMD_BUSY"));
+        let generic = XcpError::CommandRejected {
+            command: "UPLOAD",
+            code: 0x31,
+        }
+        .to_string();
+        assert!(generic.contains("0x31") && generic.contains("ERR_GENERIC"));
+        let unknown = XcpError::CommandRejected {
+            command: "UPLOAD",
+            code: 0x99,
+        }
+        .to_string();
+        assert!(unknown.contains("0x99") && !unknown.contains("ERR_"));
     }
 }

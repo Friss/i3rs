@@ -61,31 +61,58 @@ pub struct Frame<'a> {
     pub payload: &'a [u8],
 }
 
-/// Encode one frame, rejecting lengths that would otherwise wrap a u16.
-pub fn encode_frame(counter: u16, payload: &[u8]) -> Result<Vec<u8>, FrameError> {
+/// Byte span of a validated frame inside a datagram buffer, avoiding per-packet
+/// `Vec<Frame<'_>>` allocations on the receive hot path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FrameSpan {
+    pub counter: u16,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Encode one frame into a caller-provided slice, returning the written byte count.
+pub(crate) fn encode_frame_into(
+    counter: u16,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Result<usize, FrameError> {
     let length = u16::try_from(payload.len()).map_err(|_| FrameError::PayloadTooLarge {
         length: payload.len(),
     })?;
-    let mut bytes = Vec::with_capacity(HEADER_LENGTH + payload.len());
-    bytes.extend_from_slice(&length.to_le_bytes());
-    bytes.extend_from_slice(&counter.to_le_bytes());
-    bytes.extend_from_slice(payload);
+    let total = HEADER_LENGTH + payload.len();
+    debug_assert!(out.len() >= total);
+    out[..2].copy_from_slice(&length.to_le_bytes());
+    out[2..4].copy_from_slice(&counter.to_le_bytes());
+    out[4..total].copy_from_slice(payload);
+    Ok(total)
+}
+
+/// Encode one frame, rejecting lengths that would otherwise wrap a u16.
+pub fn encode_frame(counter: u16, payload: &[u8]) -> Result<Vec<u8>, FrameError> {
+    let _ = u16::try_from(payload.len()).map_err(|_| FrameError::PayloadTooLarge {
+        length: payload.len(),
+    })?;
+    let mut bytes = vec![0u8; HEADER_LENGTH + payload.len()];
+    encode_frame_into(counter, payload, &mut bytes)?;
     Ok(bytes)
 }
 
-/// Decode all frames in one datagram without copying payloads.
-///
-/// A malformed final frame fails the entire datagram. In particular, a valid
-/// prefix cannot hide a truncated response or trailing partial header.
-pub fn decode_datagram(bytes: &[u8]) -> Result<Vec<Frame<'_>>, FrameError> {
+/// Validate and record all frame spans in one datagram into `out`, reusing its
+/// allocation across datagrams. On error, `out` is cleared so partial prefixes
+/// can never be consumed.
+pub(crate) fn decode_datagram_spans(
+    bytes: &[u8],
+    out: &mut Vec<FrameSpan>,
+) -> Result<(), FrameError> {
+    out.clear();
     if bytes.is_empty() {
         return Err(FrameError::EmptyDatagram);
     }
-    let mut frames = Vec::new();
     let mut offset = 0;
     while offset < bytes.len() {
         let remaining = bytes.len() - offset;
         if remaining < HEADER_LENGTH {
+            out.clear();
             return Err(FrameError::TruncatedHeader { offset, remaining });
         }
         let length = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]) as usize;
@@ -93,19 +120,37 @@ pub fn decode_datagram(bytes: &[u8]) -> Result<Vec<Frame<'_>>, FrameError> {
         offset += HEADER_LENGTH;
         let remaining = bytes.len() - offset;
         if length > remaining {
+            out.clear();
             return Err(FrameError::TruncatedPayload {
                 offset,
                 declared: length,
                 remaining,
             });
         }
-        frames.push(Frame {
+        out.push(FrameSpan {
             counter,
-            payload: &bytes[offset..offset + length],
+            start: offset,
+            end: offset + length,
         });
         offset += length;
     }
-    Ok(frames)
+    Ok(())
+}
+
+/// Decode all frames in one datagram without copying payloads.
+///
+/// A malformed final frame fails the entire datagram. In particular, a valid
+/// prefix cannot hide a truncated response or trailing partial header.
+pub fn decode_datagram(bytes: &[u8]) -> Result<Vec<Frame<'_>>, FrameError> {
+    let mut spans = Vec::new();
+    decode_datagram_spans(bytes, &mut spans)?;
+    Ok(spans
+        .into_iter()
+        .map(|span| Frame {
+            counter: span.counter,
+            payload: &bytes[span.start..span.end],
+        })
+        .collect())
 }
 
 /// Tune initializes its outgoing counter to zero, then increments before send.

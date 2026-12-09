@@ -68,7 +68,7 @@ enum M1Command {
         source: PathBuf,
         #[arg(long)]
         destination: PathBuf,
-        /// Export the saved portion of an interrupted download as partial recordings.
+        /// Export the saved portion of an interrupted or boundary-changed download as partial recordings.
         #[arg(long)]
         recover_partial: bool,
         #[command(flatten)]
@@ -342,6 +342,7 @@ fn acquire(
         fast_upload: !args.standard_upload,
         ..CaptureLimits::default()
     };
+    let started = Instant::now();
     let mut last_progress: Option<(CaptureStage, Instant)> = None;
     capture::download_raw(
         args.endpoint,
@@ -355,7 +356,7 @@ fn acquire(
             if last_progress.is_none_or(|(stage, time)| {
                 stage != progress.stage || now.duration_since(time) >= Duration::from_secs(1)
             }) {
-                print_progress(&progress);
+                print_progress(&progress, now.saturating_duration_since(started));
                 last_progress = Some((progress.stage, now));
             }
         },
@@ -417,7 +418,7 @@ impl ConversionPrinter {
     }
 }
 
-fn print_progress(progress: &CaptureProgress) {
+fn print_progress(progress: &CaptureProgress, elapsed: Duration) {
     let label = match progress.stage {
         CaptureStage::Inspecting => "Inspecting device permissions and logging info",
         CaptureStage::ReadingSetups => "Reading logging setups",
@@ -435,8 +436,18 @@ fn print_progress(progress: &CaptureProgress) {
         .sector
         .map(|sector| format!("; sector {sector}"))
         .unwrap_or_default();
+    let rate = if progress.bytes > 0 && elapsed >= Duration::from_millis(50) {
+        let kbps = progress.bytes as f64 / elapsed.as_secs_f64() / 1000.0;
+        if kbps >= 1000.0 {
+            format!(" ({:.2} MB/s)", kbps / 1000.0)
+        } else {
+            format!(" ({kbps:.0} kB/s)")
+        }
+    } else {
+        String::new()
+    };
     eprintln!(
-        "{label}{system}{sector}; sectors {}/{}; {} bytes",
+        "{label}{system}{sector}; sectors {}/{}; {} bytes{rate}",
         progress.sectors_complete, progress.sectors_total, progress.bytes
     );
 }
