@@ -1,9 +1,9 @@
-//! Read-only acquisition into an i3rs raw investigation bundle.
+//! Acquisition into an i3rs raw investigation bundle and explicit log clearing.
 //!
 //! Files contain exact received Mo records. This format is deliberately distinct
-//! from MoTeC `.m1dli` and `.ld`: packet decoding, signatures/checksums, package
-//! reconstruction and conversion have not been validated. No erase, programming
-//! or authentication command is available through this module.
+//! from MoTeC `.m1dli` and `.ld`. Acquisition (`inspect_device`, `download_raw`)
+//! is strictly read-only; log clearing is only invoked through
+//! `erase_logging_systems` after checking active-user erase permissions.
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use super::log_image::MO_HEADER_SIZE;
-use super::log_info::{LogInfo, LogInfoError, SectorPlan};
+use super::log_info::{LogInfo, LogInfoError, SectorPlan, encode_erase_system_command};
 use super::transport::{CancellationToken, XcpClient, XcpError};
 
 mod recovery;
@@ -31,6 +31,8 @@ use recovery::{CommittedRecord, RecoveringReader, RecoverySettings};
 pub const RAW_CAPTURE_FORMAT: &str = "i3rs.m1.raw-capture.v1";
 const LOG_INFO_SELECTOR: u32 = 0x0001_0062;
 const PERMISSIONS_SELECTOR: u32 = 0x0001_0040;
+const COMMAND_MAILBOX_EXTENSION: u8 = 0x20;
+const COMMAND_MAILBOX_ADDRESS: u32 = 0;
 const WRITER_QUEUE_CAPACITY: usize = 8;
 const MANIFEST_CHECKPOINT_RECORDS: usize = 64;
 const MANIFEST_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
@@ -103,6 +105,8 @@ pub struct DeviceInspection {
     pub endpoint: String,
     pub permissions_available: bool,
     pub download_allowed: [bool; 8],
+    #[serde(default)]
+    pub erase_allowed: [bool; 8],
     pub device: Option<DeviceMapping>,
     pub systems: Vec<SystemSummary>,
     pub disconnect_diagnostic: Option<String>,
@@ -588,6 +592,134 @@ pub fn download_raw(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EraseStage {
+    Inspecting,
+    ErasingSystem,
+    Refreshing,
+    Finished,
+}
+
+#[derive(Debug, Clone)]
+pub struct EraseProgress {
+    pub stage: EraseStage,
+    pub system: Option<u8>,
+    pub systems_complete: usize,
+    pub systems_total: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct EraseResult {
+    pub endpoint: String,
+    pub cleared_systems: Vec<u8>,
+    pub after: Option<DeviceInspection>,
+    pub diagnostics: Vec<String>,
+}
+
+/// Clear saved logs on selected logging systems (wire IDs 0..8).
+///
+/// Checks active-user erase permissions for every requested system on the
+/// connection before issuing any write command. Missing, short or denied
+/// permissions fail closed without sending `DOWNLOAD`. After clearing, re-reads
+/// device logging info so callers can refresh displayed sector counts.
+pub fn erase_logging_systems(
+    endpoint: SocketAddr,
+    mut systems: Vec<u8>,
+    limits: &CaptureLimits,
+    timeout: Duration,
+    cancellation: CancellationToken,
+    mut progress: impl FnMut(EraseProgress),
+) -> Result<EraseResult, CaptureError> {
+    let result = (|| -> Result<EraseResult, CaptureErrorKind> {
+        limits.validate()?;
+        validate_systems(&mut systems)?;
+        check_cancelled(&cancellation)?;
+        let total = systems.len();
+        progress(EraseProgress {
+            stage: EraseStage::Inspecting,
+            system: None,
+            systems_complete: 0,
+            systems_total: total,
+        });
+        let mut budget = TransferBudget::new(limits.max_total_bytes);
+        let mut client = XcpClient::connect(endpoint, timeout, cancellation.clone())?;
+        let prepared = read_inspection(&mut client, endpoint, limits, &mut budget)?;
+        for &id in &systems {
+            if !prepared.summary.permissions_available
+                || !prepared.summary.erase_allowed[usize::from(id)]
+            {
+                return Err(CaptureErrorKind::ErasePermissionDenied(id));
+            }
+            if !prepared
+                .summary
+                .systems
+                .iter()
+                .any(|system| system.id == id)
+            {
+                return Err(CaptureErrorKind::MissingSystem(id));
+            }
+        }
+        check_cancelled(&cancellation)?;
+        for (index, &id) in systems.iter().enumerate() {
+            check_cancelled(&cancellation)?;
+            progress(EraseProgress {
+                stage: EraseStage::ErasingSystem,
+                system: Some(id),
+                systems_complete: index,
+                systems_total: total,
+            });
+            let record = encode_erase_system_command(id)?;
+            client.write_command_record(
+                COMMAND_MAILBOX_EXTENSION,
+                COMMAND_MAILBOX_ADDRESS,
+                &record,
+            )?;
+        }
+        progress(EraseProgress {
+            stage: EraseStage::Refreshing,
+            system: None,
+            systems_complete: total,
+            systems_total: total,
+        });
+        let mut diagnostics = Vec::new();
+        let mut after = match read_inspection(&mut client, endpoint, limits, &mut budget) {
+            Ok(refreshed) => Some(refreshed.summary),
+            Err(error) => {
+                diagnostics.push(format!(
+                    "Logs cleared, but post-clear status refresh failed: {error}"
+                ));
+                None
+            }
+        };
+        if !client.is_poisoned()
+            && let Err(error) = client.disconnect()
+        {
+            let message = format!("Logs cleared; DISCONNECT failed: {error}");
+            if let Some(summary) = after.as_mut() {
+                summary.disconnect_diagnostic = Some(message.clone());
+            }
+            diagnostics.push(message);
+        }
+        progress(EraseProgress {
+            stage: EraseStage::Finished,
+            system: None,
+            systems_complete: total,
+            systems_total: total,
+        });
+        Ok(EraseResult {
+            endpoint: endpoint.to_string(),
+            cleared_systems: systems,
+            after,
+            diagnostics,
+        })
+    })();
+    result.map_err(|kind| CaptureError {
+        kind,
+        bundle_directory: None,
+        manifest_diagnostic: None,
+    })
+}
+
 fn record_transfer_rate(manifest: &mut CaptureManifest, started: Instant) {
     let seconds = started.elapsed().as_secs_f64();
     let kb_per_second = manifest.total_bytes as f64 / (1000.0 * seconds.max(0.001));
@@ -623,10 +755,12 @@ fn read_inspection(
     let permissions = info
         .permissions
         .or_else(|| fallback.as_ref().and_then(|info| info.permissions));
-    let mut allowed = [false; 8];
+    let mut download_allowed = [false; 8];
+    let mut erase_allowed = [false; 8];
     if let Some(permissions) = permissions {
         for id in 0..8 {
-            allowed[usize::from(id)] = permissions.can_download(id);
+            download_allowed[usize::from(id)] = permissions.can_download(id);
+            erase_allowed[usize::from(id)] = permissions.can_erase(id);
         }
     }
     let device = info.device.as_ref().map(|device| DeviceMapping {
@@ -652,7 +786,8 @@ fn read_inspection(
         summary: DeviceInspection {
             endpoint: endpoint.to_string(),
             permissions_available: permissions.is_some(),
-            download_allowed: allowed,
+            download_allowed,
+            erase_allowed,
             device,
             systems,
             disconnect_diagnostic: None,
@@ -1091,6 +1226,7 @@ pub enum CaptureErrorKind {
     Json(serde_json::Error),
     InvalidInput(String),
     PermissionDenied(u8),
+    ErasePermissionDenied(u8),
     MissingSystem(u8),
     ByteLimit { remaining: u64 },
     Cancelled,
@@ -1109,6 +1245,11 @@ impl fmt::Display for CaptureErrorKind {
             Self::PermissionDenied(id) => write!(
                 f,
                 "active user does not grant logging download for system {} (wire ID {id})",
+                u16::from(*id) + 1
+            ),
+            Self::ErasePermissionDenied(id) => write!(
+                f,
+                "active user does not grant logging erase for system {} (wire ID {id})",
                 u16::from(*id) + 1
             ),
             Self::MissingSystem(id) => write!(
@@ -1615,5 +1756,269 @@ mod tests {
         assert!(!has_selector(&commands, 0x27, 0));
         assert!(!has_selector(&commands, 0x25, 0));
         assert_read_only(&commands);
+    }
+
+    fn erase_info(sectors: &[(u8, u32)], erase_mask: u8) -> Vec<u8> {
+        let mut children = vec![record(DEVICE_INFO_RECORD_TYPE, 0, &[0; 56])];
+        for &(id, end) in sectors {
+            let mut system = [0; 16];
+            system[12..16].copy_from_slice(&end.to_be_bytes());
+            children.push(record(LOG_SYSTEM_RECORD_TYPE, id, &system));
+        }
+        let mut perm_payload = [0u8; 102];
+        for id in 0u8..8 {
+            perm_payload[64 + usize::from(id)] = 0x11;
+            if (erase_mask & (1 << id)) != 0 {
+                perm_payload[83 + usize::from(id)] = 0x0c;
+            }
+        }
+        children.push(record(
+            ACTIVE_USER_RECORD_TYPE,
+            0,
+            &record(PERMISSIONS_RECORD_TYPE, 0, &perm_payload),
+        ));
+        let mut payload = Vec::new();
+        for child in children {
+            payload.resize(payload.len().next_multiple_of(4), 0);
+            payload.extend_from_slice(&child);
+        }
+        record(INFO_RECORD_TYPE, 0, &payload)
+    }
+
+    struct EraseMockDevice {
+        endpoint: SocketAddr,
+        commands: Arc<Mutex<Vec<Vec<u8>>>>,
+        erased: Arc<Mutex<Vec<u8>>>,
+        handle: thread::JoinHandle<()>,
+    }
+
+    fn mock_erase_device(
+        initial_sectors: Vec<(u8, u32)>,
+        erase_mask: u8,
+        fail_refresh: bool,
+    ) -> EraseMockDevice {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let endpoint = socket.local_addr().unwrap();
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let erased = Arc::new(Mutex::new(Vec::new()));
+        let observed = commands.clone();
+        let erased_log = erased.clone();
+        let handle = thread::spawn(move || {
+            let mut sectors = initial_sectors;
+            let mut current = Vec::new();
+            let mut offset = 0usize;
+            let mut write_target: Option<(u8, u32)> = None;
+            let mut mailbox_buf = Vec::new();
+            let mut info_reads = 0usize;
+            let mut input = [0u8; 1024];
+            loop {
+                let (len, peer) = socket.recv_from(&mut input).unwrap();
+                let frames = decode_datagram(&input[..len]).unwrap();
+                assert_eq!(frames.len(), 1);
+                let request = frames[0];
+                let command = request.payload;
+                observed.lock().unwrap().push(command.to_vec());
+                let response = match command[0] {
+                    0xff => vec![0xff, 0, 0, 64, 64, 0],
+                    0xfe => {
+                        socket
+                            .send_to(&encode_frame(request.counter, &[0xff]).unwrap(), peer)
+                            .unwrap();
+                        break;
+                    }
+                    0xf6 => {
+                        let key = (
+                            command[3],
+                            u32::from_le_bytes(command[4..8].try_into().unwrap()),
+                        );
+                        write_target = Some(key);
+                        if key == (0x26, LOG_INFO_SELECTOR) {
+                            info_reads += 1;
+                            if fail_refresh && info_reads > 1 {
+                                vec![0xfe, 0x31]
+                            } else {
+                                current = erase_info(&sectors, erase_mask);
+                                offset = 0;
+                                vec![0xff]
+                            }
+                        } else if key == (COMMAND_MAILBOX_EXTENSION, COMMAND_MAILBOX_ADDRESS) {
+                            mailbox_buf.clear();
+                            vec![0xff]
+                        } else {
+                            panic!("unexpected SET_MTA target {key:?}");
+                        }
+                    }
+                    0xf5 => {
+                        let end = offset + usize::from(command[1]);
+                        let mut response = vec![0xff];
+                        response.extend_from_slice(&current[offset..end]);
+                        offset = end;
+                        response
+                    }
+                    0xf0 => {
+                        assert_eq!(
+                            write_target,
+                            Some((COMMAND_MAILBOX_EXTENSION, COMMAND_MAILBOX_ADDRESS))
+                        );
+                        assert_eq!(command.len(), 64);
+                        let count = usize::from(command[1]);
+                        if count == 0 {
+                            assert_eq!(mailbox_buf.len(), 12);
+                            assert_eq!(&mailbox_buf[0..2], b"Mo");
+                            let sys_id = mailbox_buf[2];
+                            assert_eq!(mailbox_buf[3], 0);
+                            assert_eq!(&mailbox_buf[4..8], &0x0201_001du32.to_be_bytes());
+                            assert_eq!(&mailbox_buf[8..12], &0u32.to_be_bytes());
+                            erased_log.lock().unwrap().push(sys_id);
+                            for (id, end) in &mut sectors {
+                                if *id == sys_id {
+                                    *end = 0;
+                                }
+                            }
+                            mailbox_buf.clear();
+                        } else {
+                            mailbox_buf.extend_from_slice(&command[2..2 + count]);
+                        }
+                        vec![0xff]
+                    }
+                    opcode => panic!("unexpected opcode 0x{opcode:02x}"),
+                };
+                socket
+                    .send_to(&encode_frame(request.counter, &response).unwrap(), peer)
+                    .unwrap();
+            }
+        });
+        EraseMockDevice {
+            endpoint,
+            commands,
+            erased,
+            handle,
+        }
+    }
+
+    #[test]
+    fn erase_logging_systems_verifies_permissions_sends_exact_commands_and_refreshes() {
+        let device = mock_erase_device(vec![(0, 5), (1, 3), (2, 7)], 0b0000_0101, false);
+        let mut stages = Vec::new();
+        let result = erase_logging_systems(
+            device.endpoint,
+            vec![2, 0],
+            &CaptureLimits::default(),
+            Duration::from_secs(1),
+            CancellationToken::default(),
+            |progress| stages.push((progress.stage, progress.system)),
+        )
+        .unwrap();
+        device.handle.join().unwrap();
+        assert_eq!(result.cleared_systems, vec![0, 2]);
+        assert!(result.diagnostics.is_empty());
+        assert_eq!(*device.erased.lock().unwrap(), vec![0, 2]);
+        let after = result.after.unwrap();
+        assert!(after.erase_allowed[0]);
+        assert!(!after.erase_allowed[1]);
+        assert!(after.erase_allowed[2]);
+        assert_eq!(after.systems[0].sector_count, Some(0));
+        assert_eq!(after.systems[1].sector_count, Some(3));
+        assert_eq!(after.systems[2].sector_count, Some(0));
+        assert_eq!(
+            stages,
+            vec![
+                (EraseStage::Inspecting, None),
+                (EraseStage::ErasingSystem, Some(0)),
+                (EraseStage::ErasingSystem, Some(2)),
+                (EraseStage::Refreshing, None),
+                (EraseStage::Finished, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn erase_fails_closed_before_any_write_when_any_system_lacks_permission_or_is_short() {
+        // Short 72-byte permissions from mock_device only grant download, not erase.
+        let device = mock_device(true, false);
+        let err = erase_logging_systems(
+            device.endpoint,
+            vec![0],
+            &CaptureLimits::default(),
+            Duration::from_secs(1),
+            CancellationToken::default(),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err.kind,
+            CaptureErrorKind::ErasePermissionDenied(0)
+        ));
+        assert_read_only(&device.finish());
+
+        // Multi-system request where system 0 allows erase but system 1 does not:
+        // zero DOWNLOAD commands may be sent even for system 0.
+        let device = mock_erase_device(vec![(0, 5), (1, 3)], 0b0000_0001, false);
+        let err = erase_logging_systems(
+            device.endpoint,
+            vec![0, 1],
+            &CaptureLimits::default(),
+            Duration::from_secs(1),
+            CancellationToken::default(),
+            |_| {},
+        )
+        .unwrap_err();
+        device.handle.join().unwrap();
+        assert!(matches!(
+            err.kind,
+            CaptureErrorKind::ErasePermissionDenied(1)
+        ));
+        assert!(device.erased.lock().unwrap().is_empty());
+        assert_read_only(&device.commands.lock().unwrap());
+
+        // Invalid system lists fail before connecting.
+        for systems in [vec![], vec![8], vec![0, 0]] {
+            let err = erase_logging_systems(
+                "127.0.0.1:9".parse().unwrap(),
+                systems,
+                &CaptureLimits::default(),
+                Duration::from_secs(1),
+                CancellationToken::default(),
+                |_| {},
+            )
+            .unwrap_err();
+            assert!(matches!(err.kind, CaptureErrorKind::InvalidInput(_)));
+        }
+    }
+
+    #[test]
+    fn erase_succeeds_with_diagnostic_when_post_clear_refresh_fails() {
+        let device = mock_erase_device(vec![(0, 5)], 0b0000_0001, true);
+        let result = erase_logging_systems(
+            device.endpoint,
+            vec![0],
+            &CaptureLimits::default(),
+            Duration::from_secs(1),
+            CancellationToken::default(),
+            |_| {},
+        )
+        .unwrap();
+        device.handle.join().unwrap();
+        assert_eq!(result.cleared_systems, vec![0]);
+        assert!(result.after.is_none());
+        assert!(!result.diagnostics.is_empty());
+        assert_eq!(*device.erased.lock().unwrap(), vec![0]);
+    }
+
+    #[test]
+    fn legacy_device_inspection_json_without_erase_allowed_defaults_to_false() {
+        let legacy = serde_json::json!({
+            "endpoint": "127.0.0.1:5555",
+            "permissions_available": true,
+            "download_allowed": [true, false, false, false, false, false, false, false],
+            "device": null,
+            "systems": [],
+            "disconnect_diagnostic": null
+        });
+        let parsed: DeviceInspection = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.erase_allowed, [false; 8]);
     }
 }

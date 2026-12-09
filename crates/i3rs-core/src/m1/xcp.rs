@@ -317,6 +317,63 @@ pub fn upload_request(address_units: u8) -> [u8; 2] {
     [0xf5, address_units]
 }
 
+pub const DOWNLOAD_COMMAND: u8 = 0xf0;
+
+/// Header byte length before payload elements in a DOWNLOAD CTO packet:
+/// 2 bytes for AG=1/2 (`[0xF0, count]`), or 4 bytes for AG=4 (`[0xF0, count, 0, 0]`).
+pub fn download_header_len(granularity: AddressGranularity) -> usize {
+    match granularity {
+        AddressGranularity::Byte | AddressGranularity::Word => 2,
+        AddressGranularity::Dword => 4,
+    }
+}
+
+/// Maximum number of address-granularity elements carried in one standard DOWNLOAD packet.
+pub fn download_capacity(granularity: AddressGranularity, max_cto: u8) -> usize {
+    let header = download_header_len(granularity);
+    (usize::from(max_cto).saturating_sub(header) / granularity.bytes()).min(usize::from(u8::MAX))
+}
+
+/// Encode a zero-padded `max_cto`-byte XCP DOWNLOAD (`0xF0`) CTO payload into
+/// `out`, matching M1 Tune 1.4 (`777830`) and 1.5 (`140916cb0`).
+///
+/// An empty `data` slice encodes the zero-length DOWNLOAD commit (`[0xF0, 0, ...]`).
+/// Returns `None` if `data` is misaligned, exceeds `max_cto`, or `out` is too small.
+pub fn encode_download_request_into(
+    granularity: AddressGranularity,
+    max_cto: u8,
+    data: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
+    let ag = granularity.bytes();
+    let header = download_header_len(granularity);
+    let packet_len = usize::from(max_cto);
+    if packet_len < header || out.len() < packet_len || !data.len().is_multiple_of(ag) {
+        return None;
+    }
+    let units = data.len() / ag;
+    if units > download_capacity(granularity, max_cto) {
+        return None;
+    }
+    let target = &mut out[..packet_len];
+    target.fill(0);
+    target[0] = DOWNLOAD_COMMAND;
+    target[1] = units as u8;
+    target[header..header + data.len()].copy_from_slice(data);
+    Some(packet_len)
+}
+
+/// Construct a zero-padded `max_cto`-byte XCP DOWNLOAD (`0xF0`) CTO payload.
+pub fn download_request(
+    granularity: AddressGranularity,
+    max_cto: u8,
+    data: &[u8],
+) -> Option<Vec<u8>> {
+    let mut packet = vec![0u8; usize::from(max_cto)];
+    encode_download_request_into(granularity, max_cto, data, &mut packet)?;
+    Some(packet)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,5 +531,32 @@ mod tests {
         let big = set_mta_request(ByteOrder::BigEndian, 0x25, address);
         assert_eq!(big, [0xf6, 0, 0, 0x25, 0x12, 0x34, 0x56, 0x78]);
         assert_eq!(&encode_frame(1, &big).unwrap()[..4], &[8, 0, 1, 0]);
+    }
+
+    #[test]
+    fn encodes_download_packets_with_alignment_padding_and_zero_length_commit() {
+        assert_eq!(download_capacity(AddressGranularity::Byte, 64), 62);
+        assert_eq!(download_capacity(AddressGranularity::Word, 8), 3);
+        assert_eq!(download_capacity(AddressGranularity::Dword, 8), 1);
+        assert_eq!(download_capacity(AddressGranularity::Dword, 64), 15);
+
+        let byte_pkt = download_request(AddressGranularity::Byte, 16, &[1, 2, 3, 4]).unwrap();
+        assert_eq!(byte_pkt.len(), 16);
+        assert_eq!(&byte_pkt[..6], &[0xf0, 4, 1, 2, 3, 4]);
+        assert!(byte_pkt[6..].iter().all(|&b| b == 0));
+
+        let word_pkt = download_request(AddressGranularity::Word, 8, &[1, 2, 3, 4]).unwrap();
+        assert_eq!(word_pkt, [0xf0, 2, 1, 2, 3, 4, 0, 0]);
+
+        let dword_pkt = download_request(AddressGranularity::Dword, 12, &[1, 2, 3, 4]).unwrap();
+        assert_eq!(dword_pkt, [0xf0, 1, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0]);
+
+        let commit = download_request(AddressGranularity::Byte, 8, &[]).unwrap();
+        assert_eq!(commit, [0xf0, 0, 0, 0, 0, 0, 0, 0]);
+
+        // Misaligned or oversized payloads are rejected.
+        assert!(download_request(AddressGranularity::Word, 8, &[1, 2, 3]).is_none());
+        assert!(download_request(AddressGranularity::Dword, 8, &[0; 8]).is_none());
+        assert!(download_request(AddressGranularity::Byte, 8, &[0; 7]).is_none());
     }
 }

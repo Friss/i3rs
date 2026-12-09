@@ -913,6 +913,7 @@ mod tests {
             endpoint: "127.0.0.1:5555".into(),
             permissions_available: true,
             download_allowed: [true; 8],
+            erase_allowed: [false; 8],
             device: None,
             systems: vec![SystemSummary {
                 id: 0,

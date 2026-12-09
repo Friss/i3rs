@@ -1,10 +1,11 @@
-//! Native, read-only XCP/UDP exchanges used as M1 acquisition building blocks.
+//! Native XCP/UDP exchanges used as M1 acquisition and control building blocks.
 //!
-//! Emits only CONNECT mode zero, DISCONNECT, SET_MTA and read commands. There are
-//! no automatic command retries: UPLOAD advances the device's MTA. A timeout,
+//! Read operations emit only CONNECT mode zero, DISCONNECT, SET_MTA and read
+//! commands. Explicit command-record writes (`write_command_record`) emit
+//! SET_MTA, DOWNLOAD and a zero-length DOWNLOAD commit. There are no automatic
+//! command retries: UPLOAD and DOWNLOAD advance the device's MTA. A timeout,
 //! cancellation or invalid reply poisons the client, so delayed replies cannot
-//! accidentally continue an uncertain transfer. This is not a complete logging
-//! downloader, permission implementation or `.ld` converter.
+//! accidentally continue an uncertain transfer.
 
 use std::fmt;
 use std::io;
@@ -15,9 +16,10 @@ use std::time::{Duration, Instant};
 
 use super::log_image::{LogImageError, MO_HEADER_SIZE, MoRecordHeader};
 use super::xcp::{
-    AddressGranularity, ByteOrder, ConnectReply, DISCONNECT_REQUEST, FrameError, FrameSpan,
-    HEADER_LENGTH, ReplyError, RequestCounter, check_reply, connect_request, decode_datagram_spans,
-    encode_frame, encode_frame_into, set_mta_request, upload_request,
+    AddressGranularity, ByteOrder, ConnectReply, DISCONNECT_REQUEST, DOWNLOAD_COMMAND, FrameError,
+    FrameSpan, HEADER_LENGTH, ReplyError, RequestCounter, check_reply, connect_request,
+    decode_datagram_spans, download_capacity, encode_download_request_into, encode_frame,
+    encode_frame_into, set_mta_request, upload_request,
 };
 
 #[path = "transport/fast_upload.rs"]
@@ -273,6 +275,66 @@ impl XcpClient {
         Ok(bytes)
     }
 
+    /// Write one command record to an ECU mailbox and trigger execution via a
+    /// zero-length DOWNLOAD commit without re-sending SET_MTA, matching M1 Tune
+    /// 1.4 (`771dc0` -> `770f40`) and 1.5 (`14090c2a0` -> `14090afa0`).
+    ///
+    /// Invalid or unaligned inputs are rejected before emitting any command.
+    /// Never automatically retries on timeout or error.
+    pub fn write_command_record(
+        &mut self,
+        extension: u8,
+        address: u32,
+        record: &[u8],
+    ) -> Result<(), XcpError> {
+        self.ensure_ready()?;
+        let parameters = self.parameters();
+        let granularity = parameters.address_granularity;
+        let ag = granularity.bytes();
+        let max_cto = parameters.max_cto;
+        let max_units = download_capacity(granularity, max_cto);
+        if max_units == 0 {
+            return self.poison(XcpError::InvalidMaxCto {
+                max_cto,
+                granularity: ag,
+            });
+        }
+        if record.is_empty() || !record.len().is_multiple_of(ag) {
+            return Err(XcpError::UnalignedWrite {
+                address,
+                length: record.len(),
+                granularity: ag,
+            });
+        }
+        self.set_mta(extension, address)?;
+        let packet_len = usize::from(max_cto);
+        let mut packet = [0u8; 255];
+        for chunk in record.chunks(max_units * ag) {
+            let written = encode_download_request_into(
+                granularity,
+                max_cto,
+                chunk,
+                &mut packet[..packet_len],
+            )
+            .ok_or(XcpError::InvalidMaxCto {
+                max_cto,
+                granularity: ag,
+            })?;
+            let reply = self.exchange(&packet[..written])?;
+            self.check_ack(reply)?;
+        }
+        // Zero-length DOWNLOAD on the existing MTA commits/executes the command.
+        let written =
+            encode_download_request_into(granularity, max_cto, &[], &mut packet[..packet_len])
+                .ok_or(XcpError::InvalidMaxCto {
+                    max_cto,
+                    granularity: ag,
+                })?;
+        let reply = self.exchange(&packet[..written])?;
+        self.check_ack(reply)?;
+        Ok(())
+    }
+
     /// Complete a bounded DISCONNECT exchange. Drop separately attempts one
     /// nonblocking send, without waiting, if this was not completed.
     pub fn disconnect(&mut self) -> Result<(), XcpError> {
@@ -473,6 +535,7 @@ impl XcpClient {
                         Some(0xfe) => "DISCONNECT",
                         Some(0xf6) => "SET_MTA",
                         Some(0xf5) => "UPLOAD",
+                        Some(&DOWNLOAD_COMMAND) => "DOWNLOAD",
                         _ => "unknown command",
                     };
                     return Err(XcpError::CommandRejected { command, code });
@@ -488,7 +551,7 @@ impl XcpClient {
             .checked_add(self.timeout)
             .ok_or(XcpError::InvalidTimeout)?;
         let counter = self.counter.advance();
-        let mut stack = [0u8; 64];
+        let mut stack = [0u8; 260];
         let heap;
         let request: &[u8] = if HEADER_LENGTH + payload.len() <= stack.len() {
             let written = encode_frame_into(counter, payload, &mut stack)?;
@@ -600,6 +663,11 @@ pub enum XcpError {
         length: usize,
         granularity: usize,
     },
+    UnalignedWrite {
+        address: u32,
+        length: usize,
+        granularity: usize,
+    },
     ReadLimitExceeded {
         requested: usize,
         limit: usize,
@@ -656,6 +724,14 @@ impl fmt::Display for XcpError {
             } => write!(
                 f,
                 "XCP read length {length} for selector 0x{address:08x} is not a multiple of address granularity {granularity}"
+            ),
+            Self::UnalignedWrite {
+                address,
+                length,
+                granularity,
+            } => write!(
+                f,
+                "XCP write length {length} for selector 0x{address:08x} must be nonzero and a multiple of address granularity {granularity}"
             ),
             Self::ReadLimitExceeded { requested, limit } => write!(
                 f,
@@ -1461,5 +1537,108 @@ mod tests {
         }
         .to_string();
         assert!(unknown.contains("0x99") && !unknown.contains("ERR_"));
+    }
+
+    #[test]
+    fn write_command_record_emits_set_mta_download_and_zero_length_commit() {
+        let record = [b'M', b'o', 2, 0, 0x02, 0x01, 0x00, 0x1d, 0, 0, 0, 0];
+        let expected_record = record;
+        let (endpoint, server) = mock(0, 64, move |socket, peer| {
+            acknowledge(
+                &socket,
+                peer,
+                &set_mta_request(ByteOrder::LittleEndian, 0x20, 0),
+            );
+            let (counter, command, _) = receive(&socket, Some(peer));
+            assert_eq!(command.len(), 64);
+            assert_eq!(command[0], DOWNLOAD_COMMAND);
+            assert_eq!(command[1], 12);
+            assert_eq!(&command[2..14], &expected_record);
+            assert!(command[14..].iter().all(|&b| b == 0));
+            respond(&socket, peer, counter, &[0xff]);
+
+            // Commit must NOT re-send SET_MTA; it sends a zero-length DOWNLOAD.
+            let (counter, command, _) = receive(&socket, Some(peer));
+            assert_eq!(command.len(), 64);
+            assert_eq!(command[0], DOWNLOAD_COMMAND);
+            assert_eq!(command[1], 0);
+            assert!(command[2..].iter().all(|&b| b == 0));
+            respond(&socket, peer, counter, &[0xff]);
+
+            acknowledge(&socket, peer, &[0xfe]);
+        });
+        let mut client = client(endpoint);
+        client.write_command_record(0x20, 0, &record).unwrap();
+        client.disconnect().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn write_command_record_chunks_and_pads_for_small_cto_and_dword_granularity() {
+        let record = [b'M', b'o', 0, 0, 0x02, 0x01, 0x00, 0x1d, 0, 0, 0, 0];
+        // mode = 5 => BigEndian + Dword (AG=4), max_cto = 8 => 1 dword (4 bytes) per DOWNLOAD.
+        let expected_record = record;
+        let (endpoint, server) = mock(5, 8, move |socket, peer| {
+            acknowledge(
+                &socket,
+                peer,
+                &set_mta_request(ByteOrder::BigEndian, 0x20, 0),
+            );
+            for chunk in expected_record.chunks(4) {
+                let (counter, command, _) = receive(&socket, Some(peer));
+                assert_eq!(command.len(), 8);
+                assert_eq!(&command[..4], &[DOWNLOAD_COMMAND, 1, 0, 0]);
+                assert_eq!(&command[4..8], chunk);
+                respond(&socket, peer, counter, &[0xff]);
+            }
+            let (counter, command, _) = receive(&socket, Some(peer));
+            assert_eq!(command, [DOWNLOAD_COMMAND, 0, 0, 0, 0, 0, 0, 0]);
+            respond(&socket, peer, counter, &[0xff]);
+            acknowledge(&socket, peer, &[0xfe]);
+        });
+        let mut client = client(endpoint);
+        // Empty and unaligned writes fail before sending any wire packet and do not poison.
+        assert!(matches!(
+            client.write_command_record(0x20, 0, &[]),
+            Err(XcpError::UnalignedWrite { .. })
+        ));
+        assert!(matches!(
+            client.write_command_record(0x20, 0, &[1, 2]),
+            Err(XcpError::UnalignedWrite { .. })
+        ));
+        assert!(!client.is_poisoned());
+        client.write_command_record(0x20, 0, &record).unwrap();
+        client.disconnect().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn write_command_record_reports_download_rejection_and_poisons_session() {
+        let record = [b'M', b'o', 0, 0, 0x02, 0x01, 0x00, 0x1d, 0, 0, 0, 0];
+        let (endpoint, server) = mock(0, 64, |socket, peer| {
+            acknowledge(
+                &socket,
+                peer,
+                &set_mta_request(ByteOrder::LittleEndian, 0x20, 0),
+            );
+            let (counter, command, _) = receive(&socket, Some(peer));
+            assert_eq!(command[0], DOWNLOAD_COMMAND);
+            respond(&socket, peer, counter, &[0xfe, 0x24]);
+            let (_, next, _) = receive(&socket, Some(peer));
+            assert_eq!(next, [0xfe]);
+        });
+        let mut client = client(endpoint);
+        let err = client.write_command_record(0x20, 0, &record).unwrap_err();
+        assert!(matches!(
+            err,
+            XcpError::CommandRejected {
+                command: "DOWNLOAD",
+                code: 0x24
+            }
+        ));
+        assert!(err.to_string().contains("ERR_ACCESS_DENIED"));
+        assert!(client.is_poisoned());
+        drop(client);
+        server.join().unwrap();
     }
 }

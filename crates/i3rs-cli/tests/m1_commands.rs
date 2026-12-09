@@ -95,6 +95,7 @@ fn m1_dispatch_and_nested_help_are_recognized_without_legacy_file_fallback() {
     for command in [
         "devices",
         "inspect",
+        "clear",
         "download-raw",
         "download",
         "convert-image",
@@ -358,6 +359,8 @@ fn loopback_inspect_outputs_wire_ids_and_human_system_numbers() {
     assert_eq!(json["systems"][0]["sector_count"], 2);
     assert_eq!(json["download_allowed"][1], true);
     assert_eq!(json["download_allowed"][0], false);
+    assert_eq!(json["erase_allowed"][1], false);
+    assert_eq!(json["erase_allowed"][0], false);
 }
 
 fn crc32(bytes: &[u8]) -> u32 {
@@ -821,4 +824,139 @@ fn download_conversion_failure_reports_and_preserves_complete_raw_bundle() {
         serde_json::from_slice(&fs::read(children[0].join("manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest["state"], "complete");
     assert!(children[0].join("system-00-sector-0000000000.mo").is_file());
+}
+
+#[test]
+fn clear_requires_confirmation_and_rejects_invalid_systems_before_network_io() {
+    let output = cli(&["m1", "clear", "127.0.0.1:9", "--systems", "1"]);
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("--yes"), "{error}");
+    assert!(!error.contains("timed out"));
+
+    for systems in ["0", "9", "1,1"] {
+        let output = cli(&["m1", "clear", "127.0.0.1:9", "--systems", systems, "--yes"]);
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("1 through 8") || error.contains("distinct"),
+            "{error}"
+        );
+        assert!(!error.contains("timed out"));
+    }
+}
+
+#[test]
+fn loopback_clear_erases_selected_systems_and_reports_refreshed_counts() {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let endpoint = socket.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let build_info = |s0_end: u32, s1_end: u32| {
+            let mut s0 = [0; 16];
+            s0[12..16].copy_from_slice(&s0_end.to_be_bytes());
+            let mut s1 = [0; 16];
+            s1[12..16].copy_from_slice(&s1_end.to_be_bytes());
+            let mut permissions = [0; 102];
+            permissions[64] = 0x11;
+            permissions[65] = 0x11;
+            permissions[83] = 0x0c;
+            permissions[84] = 0x0c;
+            record(
+                INFO_RECORD_TYPE,
+                0,
+                0,
+                &joined(&[
+                    record(LOG_SYSTEM_RECORD_TYPE, 0, 0, &s0),
+                    record(LOG_SYSTEM_RECORD_TYPE, 1, 0, &s1),
+                    record(
+                        ACTIVE_USER_RECORD_TYPE,
+                        0,
+                        0,
+                        &record(PERMISSIONS_RECORD_TYPE, 0, 0, &permissions),
+                    ),
+                ]),
+            )
+        };
+        let mut s0_end = 4u32;
+        let mut s1_end = 2u32;
+        let mut selected = Vec::new();
+        let mut offset = 0usize;
+        let mut write_buf = Vec::new();
+        let mut input = [0u8; 1024];
+        loop {
+            let (len, peer) = socket.recv_from(&mut input).unwrap();
+            let frames = decode_datagram(&input[..len]).unwrap();
+            assert_eq!(frames.len(), 1);
+            let frame = frames[0];
+            let response = match frame.payload[0] {
+                0xff => vec![0xff, 0, 0, 64, 64, 0],
+                0xf6 => {
+                    let ext = frame.payload[3];
+                    let addr = u32::from_le_bytes(frame.payload[4..8].try_into().unwrap());
+                    match (ext, addr) {
+                        (0x26, 0x10062) => {
+                            selected = build_info(s0_end, s1_end);
+                            offset = 0;
+                        }
+                        (0x20, 0) => write_buf.clear(),
+                        other => panic!("unexpected SET_MTA {other:?}"),
+                    }
+                    vec![0xff]
+                }
+                0xf5 => {
+                    let end = offset + usize::from(frame.payload[1]);
+                    let mut reply = vec![0xff];
+                    reply.extend_from_slice(&selected[offset..end]);
+                    offset = end;
+                    reply
+                }
+                0xf0 => {
+                    let count = usize::from(frame.payload[1]);
+                    if count == 0 {
+                        assert_eq!(write_buf.len(), 12);
+                        assert_eq!(&write_buf[0..2], b"Mo");
+                        assert_eq!(&write_buf[4..8], &0x0201_001du32.to_be_bytes());
+                        match write_buf[2] {
+                            0 => s0_end = 0,
+                            1 => s1_end = 0,
+                            other => panic!("unexpected erased system {other}"),
+                        }
+                        write_buf.clear();
+                    } else {
+                        write_buf.extend_from_slice(&frame.payload[2..2 + count]);
+                    }
+                    vec![0xff]
+                }
+                0xfe => {
+                    socket
+                        .send_to(&encode_frame(frame.counter, &[0xff]).unwrap(), peer)
+                        .unwrap();
+                    break;
+                }
+                other => panic!("unexpected command 0x{other:02x}"),
+            };
+            socket
+                .send_to(&encode_frame(frame.counter, &response).unwrap(), peer)
+                .unwrap();
+        }
+    });
+    let json = success_json(cli(&[
+        "m1",
+        "clear",
+        &endpoint.to_string(),
+        "--systems",
+        "1",
+        "--yes",
+        "--timeout-ms",
+        "1000",
+    ]));
+    server.join().unwrap();
+    assert_eq!(json["schema_version"], "i3rs-cli.m1.clear.v1");
+    assert_eq!(json["cleared_systems"], serde_json::json!([0]));
+    assert_eq!(json["cleared_system_numbers"], serde_json::json!([1]));
+    assert_eq!(json["after"]["systems"][0]["sector_count"], 0);
+    assert_eq!(json["after"]["systems"][1]["sector_count"], 2);
 }

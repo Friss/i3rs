@@ -14,7 +14,20 @@ pub const LOG_SYSTEM_RECORD_TYPE: u32 = 0x0201_002f;
 pub const DEVICE_INFO_RECORD_TYPE: u32 = 0x0201_0033;
 pub const ACTIVE_USER_RECORD_TYPE: u32 = 0x0200_004b;
 pub const PERMISSIONS_RECORD_TYPE: u32 = 0x0201_0010;
+pub const ERASE_LOG_SYSTEM_RECORD_TYPE: u32 = 0x0201_001d;
 pub const DEFAULT_INFO_RECORD_LIMIT: usize = 4096;
+
+/// Construct the 12-byte Mo command record used by M1 Tune 1.4 (`88ab20`) and
+/// 1.5 (`140e442a0`) to erase one logging system (wire ID 0..8).
+pub fn encode_erase_system_command(system: u8) -> Result<[u8; MO_HEADER_SIZE], LogInfoError> {
+    if system >= 8 {
+        return Err(LogInfoError::InvalidSystemId(system));
+    }
+    let kind = ERASE_LOG_SYSTEM_RECORD_TYPE.to_be_bytes();
+    Ok([
+        b'M', b'o', system, 0, kind[0], kind[1], kind[2], kind[3], 0, 0, 0, 0,
+    ])
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogInfo<'a> {
@@ -166,6 +179,17 @@ impl LogPermissions<'_> {
                 .payload
                 .get(64 + usize::from(system))
                 .is_some_and(|flags| flags & 1 != 0)
+    }
+
+    /// The active user's per-system erase bit observed in Tune 1.4 (`88c4f8`)
+    /// and Tune 1.5 (`140e46f84`). Fails closed when absent or truncated.
+    pub fn can_erase(&self, system: u8) -> bool {
+        system < 8
+            && self
+                .record
+                .payload
+                .get(83 + usize::from(system))
+                .is_some_and(|flags| flags & 0x08 != 0)
     }
 }
 
@@ -558,9 +582,56 @@ mod tests {
         assert!(!rights.can_download(1));
         assert!(rights.can_download(7));
         assert!(!rights.can_download(8));
+        assert!(!rights.can_erase(0));
         assert_eq!(
             LogInfo::parse_with_limit(&bytes, 3),
             Err(LogInfoError::RecordLimitExceeded(3))
+        );
+    }
+
+    #[test]
+    fn reads_erase_permission_bits_and_fails_closed_on_short_payloads() {
+        let mut short_payload = [0; 72];
+        short_payload[64] = 0xff;
+        let short_user = record(
+            ACTIVE_USER_RECORD_TYPE,
+            0,
+            0,
+            &record(PERMISSIONS_RECORD_TYPE, 0, 0, &short_payload),
+        );
+        let short_bytes = root(&[short_user]);
+        let short_info = LogInfo::parse(&short_bytes).unwrap();
+        let short_rights = short_info.permissions.unwrap();
+        assert!(short_rights.can_download(0));
+        for id in 0..8 {
+            assert!(!short_rights.can_erase(id));
+        }
+
+        let mut full_payload = [0; 102];
+        full_payload[83] = 0x0c; // Matches real M150 capture (bit 0x08 set).
+        full_payload[84] = 0x07; // Other bits do not grant erase.
+        full_payload[90] = 0x08;
+        let full_user = record(
+            ACTIVE_USER_RECORD_TYPE,
+            0,
+            0,
+            &record(PERMISSIONS_RECORD_TYPE, 0, 0, &full_payload),
+        );
+        let full_bytes = root(&[full_user]);
+        let full_info = LogInfo::parse(&full_bytes).unwrap();
+        let full_rights = full_info.permissions.unwrap();
+        assert!(full_rights.can_erase(0));
+        assert!(!full_rights.can_erase(1));
+        assert!(full_rights.can_erase(7));
+        assert!(!full_rights.can_erase(8));
+
+        assert_eq!(
+            encode_erase_system_command(2).unwrap(),
+            [b'M', b'o', 2, 0, 0x02, 0x01, 0x00, 0x1d, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            encode_erase_system_command(8),
+            Err(LogInfoError::InvalidSystemId(8))
         );
     }
 

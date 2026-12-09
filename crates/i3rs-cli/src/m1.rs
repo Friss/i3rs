@@ -7,7 +7,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand};
-use i3rs_core::m1::capture::{self, CaptureLimits, CaptureProgress, CaptureStage};
+use i3rs_core::m1::capture::{
+    self, CaptureLimits, CaptureProgress, CaptureStage, EraseProgress, EraseStage,
+};
 use i3rs_core::m1::conversion::{
     self, ConversionLimits, ConversionProgress, ConversionResult, ConversionStage, ConversionState,
 };
@@ -39,11 +41,24 @@ enum M1Command {
         #[arg(long, default_value_t = 3000, value_parser = clap::value_parser!(u64).range(1..=60_000))]
         window_ms: u64,
     },
-    /// Read device logging information and active-user download permissions.
+    /// Read device logging information and active-user download/erase permissions.
     Inspect {
         #[arg(value_parser = parse_endpoint)]
         endpoint: SocketAddr,
         #[arg(long, default_value_t = 3000, value_parser = clap::value_parser!(u64).range(1..=60_000))]
+        timeout_ms: u64,
+    },
+    /// Clear saved logs on selected logging systems (requires --yes).
+    Clear {
+        #[arg(value_parser = parse_endpoint)]
+        endpoint: SocketAddr,
+        /// Logging systems numbered 1 through 8, comma-separated (e.g. 1,2).
+        #[arg(long, required = true, value_delimiter = ',', value_parser = parse_system)]
+        systems: Vec<u8>,
+        /// Confirm clearing saved logs on the device.
+        #[arg(long)]
+        yes: bool,
+        #[arg(long, default_value_t = 10_000, value_parser = clap::value_parser!(u64).range(1..=60_000))]
         timeout_ms: u64,
     },
     /// Download an experimental raw bundle, without producing .ld or official M1 images.
@@ -223,7 +238,7 @@ pub(super) fn run(args: M1Args) -> Result<(), String> {
             let mut value = serde_json::to_value(inspection).map_err(|error| error.to_string())?;
             value["schema_version"] = json!("i3rs-cli.m1.inspect.v1");
             value["system_numbering"] = json!(
-                "system_number is 1..8; id and download_allowed array indices are wire IDs 0..7"
+                "system_number is 1..8; id, download_allowed and erase_allowed array indices are wire IDs 0..7"
             );
             if let Some(systems) = value["systems"].as_array_mut() {
                 for system in systems {
@@ -233,6 +248,60 @@ pub(super) fn run(args: M1Args) -> Result<(), String> {
                 }
             }
             super::print_json(&value)
+        }
+        M1Command::Clear {
+            endpoint,
+            mut systems,
+            yes,
+            timeout_ms,
+        } => {
+            if !yes {
+                return Err("pass --yes to confirm clearing saved logs on the device".into());
+            }
+            systems.sort_unstable();
+            if systems.windows(2).any(|ids| ids[0] == ids[1]) {
+                return Err("logging systems must be distinct".into());
+            }
+            let wire_systems = systems.into_iter().map(|number| number - 1).collect();
+            let sigint = SigintCancellation::install();
+            let result = capture::erase_logging_systems(
+                endpoint,
+                wire_systems,
+                &CaptureLimits::default(),
+                Duration::from_millis(timeout_ms),
+                sigint.token().clone(),
+                print_erase_progress,
+            )
+            .map_err(|error| error.to_string())?;
+            let cleared_system_numbers = result
+                .cleared_systems
+                .iter()
+                .map(|id| u16::from(*id) + 1)
+                .collect::<Vec<_>>();
+            let mut after = result
+                .after
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(|error| error.to_string())?;
+            if let Some(systems) = after
+                .as_mut()
+                .and_then(|value| value["systems"].as_array_mut())
+            {
+                for system in systems {
+                    if let Some(id) = system["id"].as_u64() {
+                        system["system_number"] = json!(id + 1);
+                    }
+                }
+            }
+            super::print_json(&json!({
+                "schema_version": "i3rs-cli.m1.clear.v1",
+                "endpoint": result.endpoint,
+                "cleared_systems": result.cleared_systems,
+                "cleared_system_numbers": cleared_system_numbers,
+                "after": after,
+                "diagnostics": result.diagnostics,
+                "system_numbering": "CLI --systems and cleared_system_numbers use 1..8; cleared_systems and after IDs use 0..7",
+            }))
         }
         M1Command::DownloadRaw(args) => {
             let sigint = SigintCancellation::install();
@@ -415,6 +484,24 @@ impl ConversionPrinter {
             "{label}{system}{segment}; files {}/{}; {} bytes",
             progress.files_complete, progress.files_total, progress.bytes_written
         );
+    }
+}
+
+fn print_erase_progress(progress: EraseProgress) {
+    match progress.stage {
+        EraseStage::Inspecting => eprintln!("Checking device permissions"),
+        EraseStage::ErasingSystem => {
+            if let Some(system) = progress.system {
+                eprintln!(
+                    "Clearing system {} ({}/{})",
+                    u16::from(system) + 1,
+                    progress.systems_complete + 1,
+                    progress.systems_total
+                );
+            }
+        }
+        EraseStage::Refreshing => eprintln!("Refreshing device status"),
+        EraseStage::Finished => eprintln!("Cleared {} system(s)", progress.systems_total),
     }
 }
 

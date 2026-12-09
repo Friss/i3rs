@@ -8,7 +8,7 @@ The native desktop app provides **File → Download M1 logs…**. Scan for devic
 
 Each download creates a unique child directory containing `manifest.json` and exact received Mo records (`.mo`). The format identifier is `i3rs.m1.raw-capture.v1`. This is an i3rs investigation bundle, **not** an official `.m1dli`, `.m1dli-archive`, or `.ld` file. The app does not send these bundles to the recording loader. The raw manifest explicitly records `produces_ld=false` and `converter_validated=false`. Conversion creates a separate child directory containing fresh `.ld` files and an `i3rs.m1.converted-recordings.v1` manifest. Original raw records remain intact. The conversion manifest records its resampling policy, warnings, file completion and `vendor_compatibility_validated=false`.
 
-The acquisition transport exposes CONNECT, SET_MTA, UPLOAD, MoTeC Fast Upload and DISCONNECT. It rechecks active-user download permissions on the acquisition connection before reading sectors. Missing or malformed permissions fail closed. Credentials, unlock/key negotiation and protected-device support remain unfinished; no authentication bypass, erase, or programming command is implemented.
+The acquisition transport exposes CONNECT, SET_MTA, UPLOAD, MoTeC Fast Upload, DOWNLOAD (for explicit log clearing only), and DISCONNECT. Acquisition (`inspect`, `download-raw`, `download`) remains strictly read-only and rechecks active-user download permissions before reading sectors. Explicit log clearing (`m1 clear --yes` or the GUI clear action) rechecks active-user erase permissions before sending any write command. Missing or malformed permissions fail closed. Credentials, unlock/key negotiation and protected-device support remain unfinished; no authentication bypass or firmware programming command is implemented.
 
 CLI examples (substitute the advertised endpoint, including IPv6 scope and port):
 
@@ -21,6 +21,7 @@ cargo run --release -p i3rs-cli -- m1 convert-image /path/to/image.m1dli --desti
 cargo run --release -p i3rs-cli -- m1 convert-capture /path/to/raw-bundle --destination /existing/recordings
 cargo run --release -p i3rs-cli -- m1 convert-capture /path/to/interrupted-bundle --recover-partial --destination /existing/recordings
 cargo run --release -p i3rs-cli -- m1 download '[fe80::1%4]:5555' --systems 1,2 --destination /existing/captures
+cargo run --release -p i3rs-cli -- m1 clear '[fe80::1%4]:5555' --systems 1,2 --yes
 ```
 
 The sample endpoint is illustrative; no fixed device port is assumed. `image-info` checks an outer raw-image record and bounded plain metadata only. It does not decode channels or convert files. Native acquisition is excluded from the web build.
@@ -69,8 +70,8 @@ Retained complete REA records are in `target/motec-download-re/m1tune-focused-ev
 | `ev_4c6983852354eaaf1efbcd9d3dc75ff940102dec5a957b14ebc7c645a2d651b0`, `ev_5ee54c875a338d13692a46b6756c39700521b9b7383ee47e78ab5e4cc0ac83c7`, `0x771fa0` / `0x772600` | Extension `0x26`, selector `0x00010062` reads log information: 12-byte Mo header followed by its declared payload using the same MTA. Setups use `0x27/0`, metadata `0x2a/0`. |
 | `ev_a3557f30d1e3018229a069b71fdc82e8f6df666353fab92b10452717a15ead42`, `0x6a3580` | Log-info root `0x0200002e`; system leaves `0x0201002f`, indexed by header byte 2. Big-endian boundaries A/B at payload offsets 8/12. |
 | `ev_84ceffc74b7cd99a8bbeb9897794fd0fff599f411191b38cdf815dfc14e40eb1`, `0x6a33d0` | Device leaf `0x02010033`; optional mapping numerator at 16, last sector at 40, denominator at 44. Modern mapping uses rounded Windows MulDiv semantics. Legacy extension `0x25` packs system and sector into the address. |
-| `ev_6eccc772eacc450bf8579a8825846bc4faf99a5d06f6484a2c94a283c54d5c8d`, `0x687ab0` | Active-user `0x0200004b` contains permissions `0x02010010`; download bit is payload `[64 + system] & 1`. Fallback permissions selector is `0x00010040` on extension `0x26`. |
-| `0x88bd00`, `0x88f040` | Pipeline reads information, checks security, reads setups, metadata and sectors. Sector traversal is newest first within each selected range. Optional erase `0x88d970` is a separate stage and is deliberately absent from i3rs. |
+| `ev_6eccc772eacc450bf8579a8825846bc4faf99a5d06f6484a2c94a283c54d5c8d`, `0x687ab0`, `0x88c4f8` (1.4) / `0x140e46f84` (1.5) | Active-user `0x0200004b` contains permissions `0x02010010` (102 bytes on M150); download bit is payload `[64 + system] & 1`, erase bit is payload `[83 + system] & 0x08` (verified against captured M150 permissions record `[83..91] = 0x0c`). Fallback permissions selector is `0x00010040` on extension `0x26`. |
+| `0x88bd00`, `0x88f040`, `0x88d970`, `0x88ab20`, `0x771dc0`, `0x777830` (1.4) / `0x140e442a0`, `0x14090c2a0`, `0x140916cb0` (1.5) | Pipeline reads information, checks security, reads setups, metadata and sectors (newest first within each range). Separate explicit erase sends a 12-byte Mo command record (`0x0201001d`, system index `0..7` in header byte 2, 0-byte payload) to extension `0x20` address `0` via `SET_MTA` + `max_cto`-padded `DOWNLOAD` (`0xF0`), followed immediately by a zero-length `DOWNLOAD(0)` execute without re-sending `SET_MTA`. |
 | `ev_8b4139c0a7ece2e64906b21c8e2f6b69bb71023f0d1b6f0de5ba5e6d2a47498d`, `ev_5f3bf25d9f9f6d14225f95ab17c0d5c593233d700f32ce7ca8a70d289cc5b3e6`, `0x6a9c50` / `0xabfc60` | Mo header: `Mo` signature, control bytes 2/3, big-endian type at 4 and payload length at 8. Raw-image root type `0x01000005`. Bounds and exact outer span are checked before parsing. |
 | `0x6a9960`, `0xabea40` | Image children include source package `0x0100000e`, property groups `0x01000009`, setups `0x02000020`, metadata `0x02000046`, enables `0x02010012`, stream `0x01010002`. Property name/value are child positions 0/1, not header-byte-2 identifiers. |
 | `0xac5030` | Byte 3 selects plain or transformed payload handling. Encoding 31 is now decoded as a big-endian uncompressed-length prefix followed by one checked XZ stream; the expanded bytes must form the matching plain Mo record. Other nonzero encodings remain unsupported. Signatures and encrypted images remain unvalidated. |
@@ -119,7 +120,7 @@ Workspace tests pass, including synthetic codec, record, sector-plan, discovery-
 
 Remaining acceptance work:
 
-1. Broaden physical validation to additional M1 hardware and firmware, including reconnects after real interruptions and sustained throughput. Devices requiring credentials/keys remain unsupported.
+1. Broaden physical validation to additional M1 hardware and firmware, including reconnects after real interruptions, sustained throughput, and live ECU log clearing (`m1 clear` / GUI clear). Devices requiring credentials/keys remain unsupported.
 2. Broaden native conversion validation across additional images and Tune exports, including nondefault clocks, multiple catalogs, protected-image/permission behavior and firmware variation. Validate i3rs extended LD interoperability in other applications before claiming i2/Tune compatibility.
 3. Broaden native GUI acceptance on Windows and Linux. macOS acceptance completed after the user unlocked the Mac.
 
