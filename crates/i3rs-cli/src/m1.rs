@@ -15,6 +15,7 @@ use i3rs_core::m1::conversion::{
     OutputLayout,
 };
 use i3rs_core::m1::discovery::{self, DiscoveryReport};
+use i3rs_core::m1::image_decode::ImageDecodeLimits;
 use i3rs_core::m1::log_image::{
     MetadataGroupContents, MoRecord, MoRecordHeader, PropertyFields, RawLogImage,
 };
@@ -147,7 +148,7 @@ struct ConversionLimitArgs {
     #[arg(long, value_enum, default_value_t = CliOutputLayout::Separate)]
     output_layout: CliOutputLayout,
     /// Maximum source image or combined captured setup, metadata and sector bytes.
-    #[arg(long, default_value_t=536_870_912, value_parser=parse_record_limit)]
+    #[arg(long, default_value_t = ImageDecodeLimits::default().max_image_bytes, value_parser = parse_record_limit)]
     max_input_bytes: usize,
     #[arg(long, default_value_t=67_108_864, value_parser=parse_record_limit)]
     max_decoded_bytes: usize,

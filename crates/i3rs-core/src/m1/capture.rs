@@ -616,12 +616,69 @@ pub struct EraseResult {
     pub diagnostics: Vec<String>,
 }
 
+#[derive(Debug)]
+pub struct EraseError {
+    pub kind: CaptureErrorKind,
+    /// Wire system IDs (0..8) whose erase command was acknowledged by the ECU before failure.
+    pub cleared_systems: Vec<u8>,
+    /// Wire system ID (0..8) whose erase command was in flight when failure or cancellation occurred.
+    pub uncertain_system: Option<u8>,
+}
+
+impl fmt::Display for EraseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.cleared_systems.is_empty() && self.uncertain_system.is_none() {
+            return self.kind.fmt(f);
+        }
+        let mut wrote_prefix = false;
+        if !self.cleared_systems.is_empty() {
+            let labels: Vec<String> = self
+                .cleared_systems
+                .iter()
+                .map(|id| (u16::from(*id) + 1).to_string())
+                .collect();
+            if labels.len() == 1 {
+                write!(f, "cleared System {}", labels[0])?;
+            } else {
+                write!(f, "cleared Systems {}", labels.join(", "))?;
+            }
+            wrote_prefix = true;
+        }
+        if let Some(uncertain) = self.uncertain_system {
+            if wrote_prefix {
+                f.write_str("; ")?;
+            }
+            write!(
+                f,
+                "System {} state unknown ({}) — reconnect to check",
+                u16::from(uncertain) + 1,
+                self.kind
+            )
+        } else {
+            write!(
+                f,
+                "; stopped before remaining systems ({}) — reconnect to check",
+                self.kind
+            )
+        }
+    }
+}
+
+impl std::error::Error for EraseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.kind)
+    }
+}
+
 /// Clear saved logs on selected logging systems (wire IDs 0..8).
 ///
 /// Checks active-user erase permissions for every requested system on the
 /// connection before issuing any write command. Missing, short or denied
 /// permissions fail closed without sending `DOWNLOAD`. After clearing, re-reads
 /// device logging info so callers can refresh displayed sector counts.
+///
+/// On failure or cancellation mid-operation, [`EraseError`] reports any systems
+/// already acknowledged as cleared and any system whose erase was in flight.
 pub fn erase_logging_systems(
     endpoint: SocketAddr,
     mut systems: Vec<u8>,
@@ -629,7 +686,9 @@ pub fn erase_logging_systems(
     timeout: Duration,
     cancellation: CancellationToken,
     mut progress: impl FnMut(EraseProgress),
-) -> Result<EraseResult, CaptureError> {
+) -> Result<EraseResult, EraseError> {
+    let mut cleared = Vec::new();
+    let mut uncertain = None;
     let result = (|| -> Result<EraseResult, CaptureErrorKind> {
         limits.validate()?;
         validate_systems(&mut systems)?;
@@ -668,12 +727,16 @@ pub fn erase_logging_systems(
                 systems_complete: index,
                 systems_total: total,
             });
+            check_cancelled(&cancellation)?;
             let record = encode_erase_system_command(id)?;
+            uncertain = Some(id);
             client.write_command_record(
                 COMMAND_MAILBOX_EXTENSION,
                 COMMAND_MAILBOX_ADDRESS,
                 &record,
             )?;
+            uncertain = None;
+            cleared.push(id);
         }
         progress(EraseProgress {
             stage: EraseStage::Refreshing,
@@ -713,10 +776,10 @@ pub fn erase_logging_systems(
             diagnostics,
         })
     })();
-    result.map_err(|kind| CaptureError {
+    result.map_err(|kind| EraseError {
         kind,
-        bundle_directory: None,
-        manifest_diagnostic: None,
+        cleared_systems: cleared,
+        uncertain_system: uncertain,
     })
 }
 
@@ -2020,5 +2083,103 @@ mod tests {
         });
         let parsed: DeviceInspection = serde_json::from_value(legacy).unwrap();
         assert_eq!(parsed.erase_allowed, [false; 8]);
+    }
+
+    #[test]
+    fn erase_error_reports_already_cleared_and_uncertain_systems_on_midway_failure_or_cancel() {
+        // Case 1: System 0 succeeds, System 1 fails during DOWNLOAD(0) commit.
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let endpoint = socket.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let info_bytes = erase_info(&[(0, 5), (1, 3)], 0b0000_0011);
+            let mut offset = 0usize;
+            let mut commits = 0usize;
+            let mut input = [0u8; 1024];
+            loop {
+                let (len, peer) = socket.recv_from(&mut input).unwrap();
+                let frames = decode_datagram(&input[..len]).unwrap();
+                let req = frames[0];
+                let reply = match req.payload[0] {
+                    0xff => vec![0xff, 0, 0, 64, 64, 0],
+                    0xf6 => {
+                        offset = 0;
+                        vec![0xff]
+                    }
+                    0xf5 => {
+                        let end = offset + usize::from(req.payload[1]);
+                        let mut r = vec![0xff];
+                        r.extend_from_slice(&info_bytes[offset..end]);
+                        offset = end;
+                        r
+                    }
+                    0xf0 => {
+                        if req.payload[1] == 0 {
+                            commits += 1;
+                            if commits == 2 {
+                                vec![0xfe, 0x31]
+                            } else {
+                                vec![0xff]
+                            }
+                        } else {
+                            vec![0xff]
+                        }
+                    }
+                    0xfe => {
+                        let _ = socket.send_to(&encode_frame(req.counter, &[0xff]).unwrap(), peer);
+                        break;
+                    }
+                    other => panic!("unexpected opcode 0x{other:02x}"),
+                };
+                socket
+                    .send_to(&encode_frame(req.counter, &reply).unwrap(), peer)
+                    .unwrap();
+            }
+        });
+        let err = erase_logging_systems(
+            endpoint,
+            vec![0, 1],
+            &CaptureLimits::default(),
+            Duration::from_secs(1),
+            CancellationToken::default(),
+            |_| {},
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(err.cleared_systems, vec![0]);
+        assert_eq!(err.uncertain_system, Some(1));
+        let rendered = err.to_string();
+        assert!(rendered.contains("cleared System 1"), "{rendered}");
+        assert!(rendered.contains("System 2 state unknown"), "{rendered}");
+
+        // Case 2: Cancelled cleanly between System 0 and System 1.
+        let device = mock_erase_device(vec![(0, 5), (1, 3)], 0b0000_0011, false);
+        let cancel = CancellationToken::default();
+        let cancel_handle = cancel.clone();
+        let err = erase_logging_systems(
+            device.endpoint,
+            vec![0, 1],
+            &CaptureLimits::default(),
+            Duration::from_secs(1),
+            cancel,
+            |progress| {
+                if progress.stage == EraseStage::ErasingSystem && progress.system == Some(1) {
+                    cancel_handle.cancel();
+                }
+            },
+        )
+        .unwrap_err();
+        device.handle.join().unwrap();
+        assert_eq!(err.cleared_systems, vec![0]);
+        assert_eq!(err.uncertain_system, None);
+        assert!(matches!(err.kind, CaptureErrorKind::Cancelled));
+        let rendered = err.to_string();
+        assert!(rendered.contains("cleared System 1"), "{rendered}");
+        assert!(
+            rendered.contains("stopped before remaining systems"),
+            "{rendered}"
+        );
     }
 }

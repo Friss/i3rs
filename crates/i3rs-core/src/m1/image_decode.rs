@@ -45,8 +45,12 @@ pub struct ImageDecodeLimits {
 
 impl Default for ImageDecodeLimits {
     fn default() -> Self {
+        #[cfg(target_pointer_width = "64")]
+        const DEFAULT_MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024 * 1024;
+        #[cfg(not(target_pointer_width = "64"))]
+        const DEFAULT_MAX_IMAGE_BYTES: usize = 512 * 1024 * 1024;
         Self {
-            max_image_bytes: 512 * 1024 * 1024,
+            max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
             max_decoded_bytes: 64 * 1024 * 1024,
             max_catalog_items: 20_000,
             max_xz_memory_kib: 64 * 1024,

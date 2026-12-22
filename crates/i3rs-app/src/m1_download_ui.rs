@@ -9,8 +9,8 @@ use egui::Context;
 use i3rs_core::m1::{
     capture::{
         CaptureError, CaptureErrorKind, CaptureLimits, CaptureProgress, CaptureStage,
-        DeviceInspection, EraseProgress, EraseResult, EraseStage, SystemSummary, download_raw,
-        erase_logging_systems, inspect_device,
+        DeviceInspection, EraseError, EraseProgress, EraseResult, EraseStage, SystemSummary,
+        download_raw, erase_logging_systems, inspect_device,
     },
     conversion::{
         ConversionError, ConversionLimits, ConversionProgress, ConversionResult, ConversionStage,
@@ -50,7 +50,7 @@ struct RecordingEntry {
 enum Finished {
     Scan(Result<DiscoveryReport, String>),
     Inspect(SocketAddr, Result<DeviceInspection, CaptureError>),
-    Cleared(SocketAddr, Result<EraseResult, CaptureError>),
+    Cleared(SocketAddr, Result<EraseResult, EraseError>),
     DownloadFailed(CaptureError),
     Converted {
         from_device: bool,
@@ -1105,19 +1105,46 @@ impl M1DownloadUi {
                 self.details.extend(result.diagnostics);
             }
             Finished::Cleared(_, Err(error)) => {
-                if !matches!(
-                    error.kind,
-                    CaptureErrorKind::ErasePermissionDenied(_) | CaptureErrorKind::InvalidInput(_)
-                ) {
+                let touched_device =
+                    !error.cleared_systems.is_empty() || error.uncertain_system.is_some();
+                if touched_device
+                    || !matches!(
+                        error.kind,
+                        CaptureErrorKind::ErasePermissionDenied(_)
+                            | CaptureErrorKind::InvalidInput(_)
+                    )
+                {
                     self.invalidate_inspection();
                 }
-                match &error.kind {
-                    CaptureErrorKind::Cancelled => {
-                        self.status = "Clearing cancelled.".into();
-                    }
-                    kind => {
-                        self.status_tone = StatusTone::Warning;
-                        self.status = format!("Could not clear logs: {kind}");
+                if touched_device {
+                    self.status_tone = StatusTone::Warning;
+                    self.status = match (!error.cleared_systems.is_empty(), error.uncertain_system)
+                    {
+                        (true, Some(uncertain)) => format!(
+                            "Cleared {}; System {} state unknown — reconnect to check.",
+                            format_system_list(&error.cleared_systems),
+                            u16::from(uncertain) + 1
+                        ),
+                        (true, None) => format!(
+                            "Cleared {}; stopped before remaining systems — reconnect to check.",
+                            format_system_list(&error.cleared_systems)
+                        ),
+                        (false, Some(uncertain)) => format!(
+                            "System {} state unknown — reconnect to check.",
+                            u16::from(uncertain) + 1
+                        ),
+                        (false, None) => unreachable!(),
+                    };
+                    self.details.push(error.kind.to_string());
+                } else {
+                    match &error.kind {
+                        CaptureErrorKind::Cancelled => {
+                            self.status = "Clearing cancelled.".into();
+                        }
+                        kind => {
+                            self.status_tone = StatusTone::Warning;
+                            self.status = format!("Could not clear logs: {kind}");
+                        }
                     }
                 }
             }
@@ -1720,5 +1747,21 @@ mod tests {
         assert!(ui.clear_snapshot().is_err());
         assert_eq!(format_system_list(&[0]), "System 1");
         assert_eq!(format_system_list(&[0, 2]), "Systems 1, 3");
+
+        // Partial/uncertain erase errors report already-cleared and in-flight systems.
+        ui.finish(Finished::Cleared(
+            endpoint,
+            Err(EraseError {
+                kind: CaptureErrorKind::Cancelled,
+                cleared_systems: vec![0],
+                uncertain_system: Some(1),
+            }),
+        ));
+        assert_eq!(
+            ui.status,
+            "Cleared System 1; System 2 state unknown — reconnect to check."
+        );
+        assert_eq!(ui.status_tone, StatusTone::Warning);
+        assert!(ui.inspected.is_none());
     }
 }

@@ -58,6 +58,7 @@ enum Role {
     Setups,
     Metadata,
     Sector(u8, u32),
+    SkippedIncomplete,
 }
 impl Role {
     fn cap(self, limits: &CaptureDecodeLimits) -> usize {
@@ -65,6 +66,7 @@ impl Role {
             Self::Before | Self::After | Self::Permissions => limits.max_info_bytes,
             Self::Setups | Self::Metadata => limits.max_config_bytes,
             Self::Sector(..) => limits.max_sector_bytes,
+            Self::SkippedIncomplete => 0,
         }
     }
     fn record_type(self) -> u32 {
@@ -73,6 +75,7 @@ impl Role {
             Self::Setups => 0x0200_0020,
             Self::Metadata => 0x0200_0046,
             Self::Sector(..) => 0x0200_004c,
+            Self::SkippedIncomplete => 0,
         }
     }
 }
@@ -198,16 +201,41 @@ fn decode_bundle(
     let mut after_index = None;
     let mut setups_index = None;
     let mut metadata_index = None;
+    let mut skipped_trailing_incomplete = false;
+    let file_count = manifest.files.len();
     for (index, entry) in manifest.files.iter().enumerate() {
         check_cancelled(cancellation)?;
-        if !entry.complete
-            || entry.bytes != entry.expected_bytes
-            || entry.bytes < MO_HEADER_SIZE as u64
-        {
-            return Err("raw capture contains an incomplete record".into());
-        }
         if !names.insert(entry.file_name.as_str()) {
             return Err("raw capture has duplicate filenames".into());
+        }
+        let is_incomplete = !entry.complete
+            || entry.bytes != entry.expected_bytes
+            || entry.bytes < MO_HEADER_SIZE as u64;
+        if is_incomplete {
+            let is_trailing_sector = partial
+                && index + 1 == file_count
+                && matches!(
+                    (entry.system, entry.sector, entry.file_name.as_str()),
+                    (Some(system), Some(sector), name)
+                        if selected.contains(&system)
+                            && name == format!("system-{system:02}-sector-{sector:010}.mo")
+                );
+            if !is_trailing_sector
+                || entry.bytes > entry.expected_bytes
+                || entry.bytes > limits.max_sector_bytes as u64
+            {
+                return Err("raw capture contains an incomplete record".into());
+            }
+            total = total
+                .checked_add(entry.bytes)
+                .ok_or("raw capture total size overflow")?;
+            if total > limits.max_total_bytes {
+                return Err("raw capture total exceeds byte limit".into());
+            }
+            directory.check_size(&entry.file_name, entry.bytes)?;
+            roles.push(Role::SkippedIncomplete);
+            skipped_trailing_incomplete = true;
+            continue;
         }
         let role = match (entry.system, entry.sector, entry.file_name.as_str()) {
             (None, None, "logging-info-before.mo") => {
@@ -477,6 +505,12 @@ fn decode_bundle(
                 actual.len(),
                 expected.len(),
             ));
+        }
+        if skipped_trailing_incomplete {
+            decoded.warnings.push(
+                "Skipped trailing incomplete sector record from failed write during partial recovery."
+                    .into(),
+            );
         }
     }
     decoded.warnings.push("Recording identity and calendar metadata were unavailable in the raw capture; those session fields are blank.".into());
@@ -1237,6 +1271,92 @@ mod tests {
                 .warnings
                 .iter()
                 .any(|w| w.contains("inconsistent capture"))
+        );
+    }
+
+    #[test]
+    fn partial_recovery_skips_trailing_incomplete_sector_from_disk_error() {
+        let (f, mut manifest) = fixture();
+        // Make sector 1 self-contained (with setup + timing markers, like real M1 sectors).
+        let mut s1_packets = vec![
+            record(0x0201_004d, 0, 0, &1u32.to_be_bytes()),
+            record(0x0201_0039, 0, 0, &[1; 16]),
+            record(0x0201_0029, 0, 0, &0u32.to_be_bytes()),
+        ];
+        let mut s1_sample = 125_000_000u32.to_be_bytes().to_vec();
+        s1_sample.extend(1001.0f32.to_bits().to_be_bytes());
+        s1_sample.extend(crc32fast::hash(&s1_sample).to_be_bytes());
+        s1_packets.push(record(0x0201_002b, 0, 0, &s1_sample));
+        let self_contained_s1 = record(0x0200_004c, 0, 0, &joined(s1_packets));
+        let s1_entry = manifest
+            .files
+            .iter_mut()
+            .find(|entry| entry.sector == Some(1))
+            .unwrap();
+        manifest.total_bytes =
+            manifest.total_bytes - s1_entry.bytes + self_contained_s1.len() as u64;
+        s1_entry.bytes = self_contained_s1.len() as u64;
+        s1_entry.expected_bytes = s1_entry.bytes;
+        fs::write(f.0.join(&s1_entry.file_name), &self_contained_s1).unwrap();
+
+        // Drop logging-info-after.mo and mark the final sector (sector 0, second in newest-first order)
+        // as an incomplete write from a disk error, leaving sector 1 intact.
+        let after = manifest.files.pop().unwrap();
+        manifest.total_bytes -= after.bytes;
+        let _ = fs::remove_file(f.0.join(&after.file_name));
+
+        let last_sector = manifest.files.last_mut().unwrap();
+        assert_eq!(last_sector.sector, Some(0));
+        let partial_bytes = 5u64;
+        manifest.total_bytes = manifest.total_bytes - last_sector.bytes + partial_bytes;
+        last_sector.bytes = partial_bytes;
+        last_sector.complete = false;
+        fs::write(f.0.join(&last_sector.file_name), [0u8; 5]).unwrap();
+
+        manifest.state = CaptureState::Incomplete;
+        manifest.boundaries_unchanged = None;
+        manifest.error = Some("disk full".into());
+        save_manifest(&f.0, &manifest);
+
+        // Complete decode still rejects the incomplete bundle.
+        assert!(decode_capture(&f.0, &ImageDecodeLimits::default()).is_err());
+
+        // Partial recovery skips the trailing incomplete sector and recovers sector 1.
+        let recovered = decode_partial_capture(
+            &f.0,
+            &ImageDecodeLimits::default(),
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            recovered.telemetry.systems[0].segments[0].channels[0]
+                .samples
+                .len(),
+            1
+        );
+        assert!(
+            recovered
+                .warnings
+                .iter()
+                .any(|w| w.contains("Skipped trailing incomplete sector"))
+        );
+
+        // A non-trailing incomplete sector must still fail closed.
+        let first_sector = manifest
+            .files
+            .iter_mut()
+            .find(|entry| entry.sector == Some(1))
+            .unwrap();
+        first_sector.complete = false;
+        save_manifest(&f.0, &manifest);
+        assert!(
+            decode_partial_capture(
+                &f.0,
+                &ImageDecodeLimits::default(),
+                &CancellationToken::default(),
+            )
+            .unwrap_err()
+            .contains("incomplete record")
         );
     }
 }

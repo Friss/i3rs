@@ -48,7 +48,7 @@ impl Default for TelemetryLimits {
             max_records: 4_000_000,
             max_sectors: 10_000,
             max_channels: 16_384,
-            max_samples: 64_000_000,
+            max_samples: 150_000_000,
         }
     }
 }
