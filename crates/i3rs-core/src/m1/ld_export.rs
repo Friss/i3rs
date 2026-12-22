@@ -5,7 +5,8 @@
 //! Private signed-enum attributes make this i3rs extended LD output;
 //! interoperability with other applications has not been validated.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use crate::Session;
 
@@ -16,7 +17,11 @@ use super::{
 
 const HEADER_SIZE: usize = 0x6e2;
 const CHANNEL_BASE_SIZE: usize = 124;
-const MAX_SAMPLES: usize = 20_000_000;
+const MAX_SAMPLES: usize = 150_000_000;
+/// Whole-second NaN gap inserted between power-on segments when combining a
+/// system into one continuous `.ld` recording (strictly larger than the 1.5 s
+/// maximum interpolation/hold window for 1 Hz channels).
+pub const COMBINED_SEGMENT_GAP_SECONDS: f64 = 5.0;
 pub const SIGNED_ENUM_ATTRIBUTE_KIND: u32 = u32::from_le_bytes(*b"i3rs");
 pub const RESAMPLING_POLICY: &str = "Common segment t0, per-channel k/frequency grids through the last segment sample. Floating engineering values use linear interpolation only inside source brackets no wider than 1.5 periods. Synchronized GPS coordinate pairs hold the previous pair at transitions to or from (0, 0), Lap Time Running holds the previous sample across lap resets, and GPS True Course interpolates along the shortest 0-360 deg arc. Integer/state values use previous-value hold for at most 1.5 periods. Missing coverage is NaN. Exact matches use 16 machine-epsilon relative time tolerance. Source timestamps must be strictly increasing; channels are never shifted to their own first sample.";
 
@@ -53,7 +58,7 @@ pub fn encode_segment(
         source_count = source_count
             .checked_add(channel.samples.len())
             .filter(|count| *count <= MAX_SAMPLES)
-            .ok_or("LD source exceeds 20 million samples")?;
+            .ok_or("LD source exceeds 150 million samples")?;
         let mut previous = None;
         for sample in &channel.samples {
             if !sample.time_seconds.is_finite()
@@ -85,13 +90,13 @@ pub fn encode_segment(
     for channel in &segment.channels {
         let scaled = duration * channel.frequency_hz;
         if !scaled.is_finite() || scaled >= MAX_SAMPLES as f64 {
-            return Err("LD output grid exceeds 20 million samples".into());
+            return Err("LD output grid exceeds 150 million samples".into());
         }
         let count = (scaled + time_tolerance(scaled, 0.)).floor() as usize + 1;
         sample_count = sample_count
             .checked_add(count)
             .filter(|count| *count <= MAX_SAMPLES)
-            .ok_or("LD output exceeds 20 million samples")?;
+            .ok_or("LD output exceeds 150 million samples")?;
         counts.push(count);
         specs.push(ChannelSpec {
             name: &channel.name,
@@ -317,6 +322,139 @@ fn resampled_value(
     resampled_value_with_mode(&channel.samples, max_gap, mode, time, cursor)
 }
 
+/// Merge multiple non-empty segments from one logging system into a single
+/// continuous `DecodedSegment`, inserting a [`COMBINED_SEGMENT_GAP_SECONDS`]
+/// whole-second NaN gap between sessions so interpolation never bridges resets.
+pub fn combine_segments(segments: &[&DecodedSegment]) -> Result<DecodedSegment, String> {
+    if segments.is_empty() {
+        return Err("cannot combine an empty segment list".into());
+    }
+    if segments.len() == 1 {
+        return Ok(segments[0].clone());
+    }
+    type ChannelKey = (String, String, u64, ValueType);
+    let mut key_to_index: HashMap<ChannelKey, usize> = HashMap::new();
+    let mut sample_counts: Vec<usize> = Vec::new();
+    let mut total_samples: usize = 0;
+
+    // Pass 1: discover distinct channels and count total samples per channel.
+    for segment in segments {
+        for channel in &segment.channels {
+            if channel.samples.is_empty() {
+                continue;
+            }
+            total_samples = total_samples
+                .checked_add(channel.samples.len())
+                .filter(|&count| count <= MAX_SAMPLES)
+                .ok_or("combined LD source exceeds 150 million samples")?;
+            let key = (
+                channel.name.clone(),
+                channel.unit.clone(),
+                channel.frequency_hz.to_bits(),
+                channel.data_type,
+            );
+            if let Some(&idx) = key_to_index.get(&key) {
+                sample_counts[idx] += channel.samples.len();
+            } else {
+                let idx = sample_counts.len();
+                key_to_index.insert(key, idx);
+                sample_counts.push(channel.samples.len());
+            }
+        }
+    }
+    if sample_counts.is_empty() {
+        return Err("combined LD segment has no timestamped samples".into());
+    }
+
+    // Pass 2: build merged channels with exact capacities and shifted timestamps.
+    let mut channels: Vec<Option<TelemetryChannel>> = vec![None; sample_counts.len()];
+    let mut used_names: HashMap<String, usize> = HashMap::new();
+    let mut offset = 0.0f64;
+
+    for segment in segments {
+        let mut segment_duration = 0.0f64;
+        for channel in &segment.channels {
+            if let Some(last) = channel.samples.last() {
+                if !last.time_seconds.is_finite() || last.time_seconds < 0.0 {
+                    return Err(format!(
+                        "Channel {} has invalid source timestamp",
+                        channel.name
+                    ));
+                }
+                segment_duration = segment_duration.max(last.time_seconds);
+            }
+        }
+        for channel in &segment.channels {
+            if channel.samples.is_empty() {
+                continue;
+            }
+            let key = (
+                channel.name.clone(),
+                channel.unit.clone(),
+                channel.frequency_hz.to_bits(),
+                channel.data_type,
+            );
+            let idx = key_to_index[&key];
+            let target = match &mut channels[idx] {
+                Some(existing) => {
+                    if !Arc::ptr_eq(&existing.enum_labels, &channel.enum_labels)
+                        && !channel.enum_labels.is_empty()
+                        && existing.enum_labels != channel.enum_labels
+                    {
+                        let mut merged = (*existing.enum_labels).clone();
+                        for (&k, v) in channel.enum_labels.iter() {
+                            merged.entry(k).or_insert_with(|| v.clone());
+                        }
+                        existing.enum_labels = Arc::new(merged);
+                    }
+                    existing.display_decimals =
+                        existing.display_decimals.max(channel.display_decimals);
+                    existing
+                }
+                slot @ None => {
+                    let count = used_names.entry(channel.name.clone()).or_insert(0);
+                    *count += 1;
+                    let name = if *count == 1 {
+                        channel.name.clone()
+                    } else {
+                        format!("{} ({} Hz)", channel.name, channel.frequency_hz)
+                    };
+                    let mut samples = Vec::new();
+                    samples
+                        .try_reserve_exact(sample_counts[idx])
+                        .map_err(|_| "Could not allocate combined LD sample buffer")?;
+                    slot.insert(TelemetryChannel {
+                        data_type: channel.data_type,
+                        base: channel.base,
+                        address: channel.address,
+                        name,
+                        unit: channel.unit.clone(),
+                        enum_labels: Arc::clone(&channel.enum_labels),
+                        display_decimals: channel.display_decimals,
+                        frequency_hz: channel.frequency_hz,
+                        samples,
+                    })
+                }
+            };
+            for sample in &channel.samples {
+                target.samples.push(TimestampedSample {
+                    time_seconds: sample.time_seconds + offset,
+                    value: sample.value,
+                    source_word: sample.source_word,
+                });
+            }
+        }
+        offset = (offset + segment_duration).ceil() + COMBINED_SEGMENT_GAP_SECONDS;
+    }
+
+    Ok(DecodedSegment {
+        index: 0,
+        start_ticks: segments.first().unwrap().start_ticks,
+        end_ticks: segments.last().unwrap().end_ticks,
+        channels: channels.into_iter().flatten().collect(),
+    })
+}
+
 /// Encode supplied grids as little-endian f64 samples in engineering units.
 /// Frequencies must be integral 1–65535 Hz. Missing values must already be NaN;
 /// there is no interpolation, padding or change to the supplied sample counts.
@@ -340,7 +478,7 @@ pub fn encode_channels(
         samples = samples
             .checked_add(channel.values.len())
             .filter(|count| *count <= MAX_SAMPLES)
-            .ok_or("LD output exceeds 20 million samples")?;
+            .ok_or("LD output exceeds 150 million samples")?;
         specs.push(ChannelSpec {
             name: &channel.name,
             unit: &channel.unit,
@@ -1057,5 +1195,43 @@ mod tests {
         assert!(volt_values[0].is_nan());
         assert_eq!(volt_values[1], 12.5);
         assert!(volt_values[2].is_nan());
+    }
+
+    #[test]
+    fn combine_segments_joins_sessions_with_clean_nan_gap() {
+        let seg1 = DecodedSegment {
+            index: 0,
+            start_ticks: 100,
+            end_ticks: 200,
+            channels: vec![timestamped(
+                "Speed",
+                ValueType::F32,
+                1.,
+                &[(0., 10.), (1.2, 20.)],
+            )],
+        };
+        let seg2 = DecodedSegment {
+            index: 1,
+            start_ticks: 500,
+            end_ticks: 600,
+            channels: vec![timestamped(
+                "Speed",
+                ValueType::F32,
+                1.,
+                &[(0., 30.), (1., 40.)],
+            )],
+        };
+        let combined = combine_segments(&[&seg1, &seg2]).unwrap();
+        assert_eq!(combined.start_ticks, 100);
+        assert_eq!(combined.end_ticks, 600);
+        // seg1 ends at 1.2 -> ceil(1.2) + 5.0 = 7.0 offset for seg2.
+        let bytes = encode_segment(&combined, &session(), 100_000).unwrap();
+        let ld = LdFile::from_bytes(bytes).unwrap();
+        let values = ld.read_channel_data(&ld.channels[0]).unwrap();
+        assert_eq!(values[0], 10.);
+        assert!(values[2].is_nan());
+        assert!(values[6].is_nan());
+        assert_eq!(values[7], 30.);
+        assert_eq!(values[8], 40.);
     }
 }

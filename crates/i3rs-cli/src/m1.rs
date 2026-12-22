@@ -6,12 +6,13 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use i3rs_core::m1::capture::{
     self, CaptureLimits, CaptureProgress, CaptureStage, EraseProgress, EraseStage,
 };
 use i3rs_core::m1::conversion::{
     self, ConversionLimits, ConversionProgress, ConversionResult, ConversionStage, ConversionState,
+    OutputLayout,
 };
 use i3rs_core::m1::discovery::{self, DiscoveryReport};
 use i3rs_core::m1::log_image::{
@@ -123,14 +124,34 @@ struct CaptureArgs {
     timeout_ms: u64,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum CliOutputLayout {
+    Separate,
+    Combined,
+    Both,
+}
+
+impl From<CliOutputLayout> for OutputLayout {
+    fn from(layout: CliOutputLayout) -> Self {
+        match layout {
+            CliOutputLayout::Separate => Self::Separate,
+            CliOutputLayout::Combined => Self::Combined,
+            CliOutputLayout::Both => Self::Both,
+        }
+    }
+}
+
 #[derive(Args)]
 struct ConversionLimitArgs {
+    /// Emit one file per session (separate), one combined file per system (combined), or both.
+    #[arg(long, value_enum, default_value_t = CliOutputLayout::Separate)]
+    output_layout: CliOutputLayout,
     /// Maximum source image or combined captured setup, metadata and sector bytes.
     #[arg(long, default_value_t=536_870_912, value_parser=parse_record_limit)]
     max_input_bytes: usize,
     #[arg(long, default_value_t=67_108_864, value_parser=parse_record_limit)]
     max_decoded_bytes: usize,
-    #[arg(long, default_value_t=268_435_456, value_parser=parse_ld_limit)]
+    #[arg(long, default_value_t=1_073_741_824, value_parser=parse_ld_limit)]
     max_output_file_bytes: usize,
     #[arg(long, default_value_t=2_147_483_648_u64, value_parser=clap::value_parser!(u64).range(1762..))]
     max_total_output_bytes: u64,
@@ -147,15 +168,18 @@ struct ConversionLimitArgs {
 }
 impl ConversionLimitArgs {
     fn into_limits(self) -> ConversionLimits {
-        let mut limits = ConversionLimits::default();
+        let mut limits = ConversionLimits {
+            output_layout: self.output_layout.into(),
+            max_file_bytes: self.max_output_file_bytes,
+            max_total_output_bytes: self.max_total_output_bytes,
+            max_files: self.max_output_files as usize,
+            ..ConversionLimits::default()
+        };
         limits.decode.max_image_bytes = self.max_input_bytes;
         limits.decode.max_decoded_bytes = self.max_decoded_bytes;
         limits.decode.telemetry.max_samples = self.max_samples;
         limits.decode.telemetry.max_channels = self.max_channels;
         limits.decode.telemetry.max_records = self.max_records;
-        limits.max_file_bytes = self.max_output_file_bytes;
-        limits.max_total_output_bytes = self.max_total_output_bytes;
-        limits.max_files = self.max_output_files as usize;
         limits
     }
 }
@@ -322,31 +346,40 @@ pub(super) fn run(args: M1Args) -> Result<(), String> {
             let conversion_limits = conversion.into_limits();
             let raw = acquire(capture, sigint.token().clone())?;
             let mut progress = ConversionPrinter::default();
-            let converted = conversion::convert_capture_directory(
+            match conversion::convert_capture_directory(
                 &raw.directory,
                 &destination,
                 &conversion_limits,
                 sigint.token().clone(),
                 |update| progress.print(update),
-            )
-            .map_err(|error| {
-                format!(
-                    "{error}; raw capture retained at {}",
-                    raw.directory.display()
-                )
-            })?;
-            print_conversion_result(
-                json!({
+            ) {
+                Ok(converted) => print_conversion_result(
+                    json!({
+                        "schema_version":"i3rs-cli.m1.download.v1",
+                        "raw_directory":raw.directory,
+                        "raw_manifest":raw.manifest,
+                        "directory":converted.directory,
+                        "manifest":converted.manifest,
+                        "system_numbering":"CLI --systems uses 1..8; manifest system IDs use 0..7",
+                    }),
+                    &converted,
+                    false,
+                ),
+                Err(error) if error.is_no_recordings() => super::print_json(&json!({
                     "schema_version":"i3rs-cli.m1.download.v1",
                     "raw_directory":raw.directory,
                     "raw_manifest":raw.manifest,
-                    "directory":converted.directory,
-                    "manifest":converted.manifest,
+                    "directory":Value::Null,
+                    "manifest":Value::Null,
+                    "recordings":0,
+                    "message":"No recorded telemetry logs found on the device.",
                     "system_numbering":"CLI --systems uses 1..8; manifest system IDs use 0..7",
-                }),
-                &converted,
-                false,
-            )
+                })),
+                Err(error) => Err(format!(
+                    "{error}; raw capture retained at {}",
+                    raw.directory.display()
+                )),
+            }
         }
         M1Command::ConvertImage {
             source,

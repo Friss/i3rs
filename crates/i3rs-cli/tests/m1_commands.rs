@@ -960,3 +960,23 @@ fn loopback_clear_erases_selected_systems_and_reports_refreshed_counts() {
     assert_eq!(json["after"]["systems"][0]["sector_count"], 0);
     assert_eq!(json["after"]["systems"][1]["sector_count"], 2);
 }
+
+#[test]
+fn convert_image_cli_supports_combined_output_layout() {
+    let directory = TestDirectory::new();
+    let path = directory.file(&synthetic_native_image());
+    let json = success_json(cli(&[
+        "m1",
+        "convert-image",
+        path.to_str().unwrap(),
+        "--destination",
+        directory.0.to_str().unwrap(),
+        "--output-layout",
+        "combined",
+    ]));
+    assert_eq!(
+        json["manifest"]["files"][0]["file_name"],
+        "system-01-combined.ld"
+    );
+    assert_eq!(json["manifest"]["files"][0]["combined"], true);
+}

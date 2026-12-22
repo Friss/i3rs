@@ -20,7 +20,7 @@ cargo run --release -p i3rs-cli -- m1 image-info /path/to/image.m1dli
 cargo run --release -p i3rs-cli -- m1 convert-image /path/to/image.m1dli --destination /existing/recordings
 cargo run --release -p i3rs-cli -- m1 convert-capture /path/to/raw-bundle --destination /existing/recordings
 cargo run --release -p i3rs-cli -- m1 convert-capture /path/to/interrupted-bundle --recover-partial --destination /existing/recordings
-cargo run --release -p i3rs-cli -- m1 download '[fe80::1%4]:5555' --systems 1,2 --destination /existing/captures
+cargo run --release -p i3rs-cli -- m1 download '[fe80::1%4]:5555' --systems 1,2 --destination /existing/captures --output-layout both
 cargo run --release -p i3rs-cli -- m1 clear '[fe80::1%4]:5555' --systems 1,2 --yes
 ```
 
@@ -120,7 +120,7 @@ Workspace tests pass, including synthetic codec, record, sector-plan, discovery-
 
 Remaining acceptance work:
 
-1. Broaden physical validation to additional M1 hardware and firmware, including reconnects after real interruptions, sustained throughput, and live ECU log clearing (`m1 clear` / GUI clear). Devices requiring credentials/keys remain unsupported.
+1. Broaden physical validation to additional M1 hardware and firmware, including reconnects after real interruptions and sustained throughput. Devices requiring credentials/keys remain unsupported.
 2. Broaden native conversion validation across additional images and Tune exports, including nondefault clocks, multiple catalogs, protected-image/permission behavior and firmware variation. Validate i3rs extended LD interoperability in other applications before claiming i2/Tune compatibility.
 3. Broaden native GUI acceptance on Windows and Linux. macOS acceptance completed after the user unlocked the Mac.
 
@@ -174,6 +174,10 @@ All 207 shared channels matched by name, units and sample rate. Tune also export
 - **Raw acquisition persistence & transport**: Replaced per-sector synchronous `sync_all()` (`F_FULLFSYNC` on macOS) and unbuffered O(N²) `manifest.json` rewrites with a bounded background `RecordWriter` (offloading file writes, `sync_data()`, SHA-256 digests, and periodic buffered manifest checkpoints while preserving a final `sync_all()` manifest and full flush before reconnect validation). Raised the Fast Upload block cap from 512 KiB to 4 MiB with explicit 16-bit chunk-index validation, added step-down `SO_RCVBUF` sizing up to 4 MiB (logged in diagnostics), eliminated per-datagram/per-sector receive allocations, quantized `SO_RCVTIMEO` updates, and ignored stale zero-length frames whose counters do not match the active command before payload validation.
 - **Recovery & decoding correctness**: Reordered recovery validation to verify permissions and exact `info`/`permissions` bytes (`SourceChanged`) before sector-plan limit checks, included `address_granularity` in Fast Upload reconnect checks, added `DeviceInfo` sector-mapping consistency checks on complete captures, enabled partial recovery (`--recover-partial` and GUI recovery) for `Inconsistent` captures with explicit provenance warnings, and expanded SI/engineering unit conversions in `catalog.rs`.
 - **Decode & LD export efficiency**: Streamed raw-capture sector decoding oldest-first without concatenating sectors in RAM, replaced per-element XML attribute `BTreeMap`s with streaming validation, pre-resolved telemetry groups onto dense channel slots, hoisted `ResampleMode` out of the per-sample loop, and serialized resampled `f64` samples directly into the final LD buffer without an intermediate `Vec<OutputChannel>`.
-- **Measured local results (software benchmarks, not re-measured on physical M150 hardware)**:
+- **Measured local results (software benchmarks)**:
   - 992-sector + 700 KiB metadata loopback Fast Upload benchmark (264.86 MB total, verified byte-for-byte): completed in **4.15 s** (**63.89 MB/s** overall, **4.18 ms/sector** including mock server and disk writes) with `SO_RCVBUF 4194304` bytes and flat throughput across all 992 sectors.
   - Real 65 MB `.m1dli` conversion (`S1_#28299_20261124_102758.m1dli` → 6 `.ld` files, 99.47 MB): user CPU dropped from **0.45 s → 0.18 s** (wall time **0.66 s → 0.47 s**), peak RSS dropped from **586 MB → 514 MB**, and streaming raw-capture conversion matched image conversion bit-for-bit after the session header on the real M150 fixture.
+- **Live M150 validation (2026-12-21)**:
+  - Full 992-sector acquisition (257.60 MB across sectors `21474..22466`) completed in **105.36 s** (**2,445 kB/s average**, up from 1,609 kB/s) with verified Fast Upload and `SO_RCVBUF 4194304`, converting cleanly into 24 `.ld` recordings (414.41 MB total, 207 channels).
+  - Standalone log clearing (`0x0201_001d` on extension `0x20` + zero-length `DOWNLOAD(0)`) succeeded on live M150 hardware, advancing System 1 from `21474..22466` to `22466..22467`. Immediately after erase, the M150 logs one 580-byte diagnostic `SYSINFO` (`0x0201_0028`) sector (`logging_stream_consolidate` / `logging_metadata_consolidate`) containing zero numeric telemetry packets (`0x0201_002b`); downloading a capture with zero numeric telemetry now reports that no recorded logs were found rather than failing with a conversion error.
+  - Added `--output-layout separate|combined|both` (and GUI **Files: Separate | Combined | Both**) so users can export per-session `.ld` files, a single combined `.ld` file per logging system (joining sessions with a 5 s whole-second NaN gap), or both.

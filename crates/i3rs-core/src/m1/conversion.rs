@@ -16,15 +16,30 @@ use serde::{Deserialize, Serialize};
 
 use super::capture_decode::{decode_capture_with_cancel, decode_partial_capture};
 use super::image_decode::{DecodedImage, ImageDecodeLimits, decode_image};
-use super::ld_export::{RESAMPLING_POLICY, encode_segment};
+use super::ld_export::{RESAMPLING_POLICY, combine_segments, encode_segment};
+use super::telemetry::DecodedSegment;
 use super::transport::CancellationToken;
 
 pub const CONVERSION_FORMAT: &str = "i3rs.m1.converted-recordings.v1";
+pub const NO_RECORDINGS_MESSAGE: &str = "M1 source contains no numeric recording segments";
 const LD_HEADER_SIZE: usize = 0x6e2;
 const MAX_FILES: usize = 10_000;
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 const IO_CHUNK: usize = 256 * 1024;
 static DIRECTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Controls how power-on/reset segments within each logging system are emitted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputLayout {
+    /// One `.ld` recording per power-on/reset segment.
+    #[default]
+    Separate,
+    /// One combined `.ld` recording per logging system (sessions joined with a 5 s NaN gap).
+    Combined,
+    /// Write both a combined recording per multi-segment system and individual segment recordings.
+    Both,
+}
 
 #[derive(Debug, Clone)]
 pub struct ConversionLimits {
@@ -33,15 +48,17 @@ pub struct ConversionLimits {
     /// Sum of LD bytes, excluding the separately bounded JSON manifest.
     pub max_total_output_bytes: u64,
     pub max_files: usize,
+    pub output_layout: OutputLayout,
 }
 
 impl Default for ConversionLimits {
     fn default() -> Self {
         Self {
             decode: ImageDecodeLimits::default(),
-            max_file_bytes: 256 * 1024 * 1024,
+            max_file_bytes: 1024 * 1024 * 1024,
             max_total_output_bytes: 2 * 1024 * 1024 * 1024,
             max_files: 1024,
+            output_layout: OutputLayout::Separate,
         }
     }
 }
@@ -83,12 +100,19 @@ pub enum ConversionState {
     Complete,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConvertedFile {
     pub file_name: String,
     /// Zero-based source logging system ID.
     pub system: u8,
     pub segment: usize,
+    /// True when this file combines multiple power-on/reset segments for `system`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub combined: bool,
     pub start_ticks: u64,
     pub end_ticks: u64,
     pub channels: usize,
@@ -275,12 +299,23 @@ pub fn persist_decoded(
                 "conversion source metadata exceeds its bounds or has an invalid clock".into(),
             );
         }
+        enum PlannedOutput<'a> {
+            Segment {
+                system: u8,
+                segment: &'a DecodedSegment,
+            },
+            Combined {
+                system: u8,
+                segments: Vec<&'a DecodedSegment>,
+            },
+        }
         let mut plan = Vec::new();
         let mut identifiers = BTreeSet::new();
         for system in &decoded.telemetry.systems {
             if system.system_id >= 8 {
                 return Err("conversion logging system must be in 0..8".into());
             }
+            let mut non_empty = Vec::new();
             for segment in &system.segments {
                 if !segment
                     .channels
@@ -289,20 +324,62 @@ pub fn persist_decoded(
                 {
                     continue;
                 }
-                if plan.len() >= limits.max_files {
-                    return Err("M1 conversion exceeds its output file-count limit".into());
-                }
                 if segment.index.checked_add(1).is_none() {
                     return Err("M1 segment output identifier overflow".into());
                 }
                 if !identifiers.insert((system.system_id, segment.index)) {
                     return Err("duplicate M1 system/segment output identifier".into());
                 }
-                plan.push((system.system_id, segment));
+                non_empty.push(segment);
+            }
+            if non_empty.is_empty() {
+                continue;
+            }
+            match limits.output_layout {
+                OutputLayout::Separate => {
+                    for segment in non_empty {
+                        if plan.len() >= limits.max_files {
+                            return Err("M1 conversion exceeds its output file-count limit".into());
+                        }
+                        plan.push(PlannedOutput::Segment {
+                            system: system.system_id,
+                            segment,
+                        });
+                    }
+                }
+                OutputLayout::Combined => {
+                    if plan.len() >= limits.max_files {
+                        return Err("M1 conversion exceeds its output file-count limit".into());
+                    }
+                    plan.push(PlannedOutput::Combined {
+                        system: system.system_id,
+                        segments: non_empty,
+                    });
+                }
+                OutputLayout::Both => {
+                    if non_empty.len() > 1 {
+                        if plan.len() >= limits.max_files {
+                            return Err("M1 conversion exceeds its output file-count limit".into());
+                        }
+                        plan.push(PlannedOutput::Combined {
+                            system: system.system_id,
+                            segments: non_empty.clone(),
+                        });
+                    }
+                    for segment in non_empty {
+                        if plan.len() >= limits.max_files {
+                            return Err("M1 conversion exceeds its output file-count limit".into());
+                        }
+                        plan.push(PlannedOutput::Segment {
+                            system: system.system_id,
+                            segment,
+                        });
+                    }
+                }
             }
         }
         if plan.is_empty() {
-            return Err("M1 source contains no numeric recording segments".into());
+            return Err(NO_RECORDINGS_MESSAGE.into());
         }
         progress(ConversionProgress {
             files_total: plan.len(),
@@ -329,12 +406,25 @@ pub fn persist_decoded(
         let current = manifest.as_mut().unwrap();
         write_manifest(&child.join("manifest.json"), current)?;
         let mut completed = 0;
-        for (system, segment) in &plan {
+        for item in &plan {
             check_cancelled(&cancellation)?;
+            let (system, combined, owned_combined, segment_ref): (
+                u8,
+                bool,
+                Option<DecodedSegment>,
+                Option<&DecodedSegment>,
+            ) = match item {
+                PlannedOutput::Segment { system, segment } => (*system, false, None, Some(segment)),
+                PlannedOutput::Combined { system, segments } => {
+                    let merged = combine_segments(segments)?;
+                    (*system, true, Some(merged), None)
+                }
+            };
+            let segment = owned_combined.as_ref().or(segment_ref).unwrap();
             let report = ConversionProgress {
                 stage: ConversionStage::WritingOutput,
-                system: Some(*system),
-                segment: Some(segment.index),
+                system: Some(system),
+                segment: (!combined).then_some(segment.index),
                 files_complete: completed,
                 files_total: plan.len(),
                 bytes_written: current.total_bytes,
@@ -357,11 +447,15 @@ pub fn persist_decoded(
             } else {
                 ""
             };
-            let name = format!(
-                "{prefix}system-{:02}-segment-{:04}.ld",
-                u16::from(*system) + 1,
-                segment.index + 1
-            );
+            let name = if combined {
+                format!("{prefix}system-{:02}-combined.ld", u16::from(system) + 1)
+            } else {
+                format!(
+                    "{prefix}system-{:02}-segment-{:04}.ld",
+                    u16::from(system) + 1,
+                    segment.index + 1
+                )
+            };
             // Stage into a .partial filename until sync_all completes so an
             // interrupted write never masquerades as a readable .ld recording.
             let staged_name = format!("{name}.partial");
@@ -374,8 +468,9 @@ pub fn persist_decoded(
                 .map_err(io_error)?;
             current.files.push(ConvertedFile {
                 file_name: staged_name,
-                system: *system,
+                system,
                 segment: segment.index,
+                combined,
                 start_ticks: segment.start_ticks,
                 end_ticks: segment.end_ticks,
                 channels: segment.channels.len(),
@@ -621,6 +716,10 @@ pub struct ConversionError {
     pub manifest_diagnostic: Option<String>,
 }
 impl ConversionError {
+    pub fn is_no_recordings(&self) -> bool {
+        self.message == NO_RECORDINGS_MESSAGE
+    }
+
     fn before_output(message: String) -> Self {
         Self {
             message,
@@ -797,6 +896,94 @@ mod tests {
         )
         .unwrap();
         assert_ne!(again.directory, result.directory);
+    }
+
+    #[test]
+    fn combined_and_both_output_layouts_emit_expected_recordings() {
+        let base = TempDirectory::new();
+        let decoded = decoded();
+
+        let combined_limits = ConversionLimits {
+            output_layout: OutputLayout::Combined,
+            ..ConversionLimits::default()
+        };
+        let combined = persist_decoded(
+            &decoded,
+            source(),
+            &base.0,
+            &combined_limits,
+            CancellationToken::default(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(combined.manifest.files.len(), 1);
+        assert_eq!(
+            combined.manifest.files[0].file_name,
+            "system-01-combined.ld"
+        );
+        assert!(combined.manifest.files[0].combined);
+        let ld = crate::LdFile::from_bytes(
+            fs::read(combined.directory.join("system-01-combined.ld")).unwrap(),
+        )
+        .unwrap();
+        let data = ld.read_channel_data(&ld.channels[0]).unwrap();
+        // Segment 0: [0.0=1000, 1.0=2000], 5 s NaN gap at 2..=5, Segment 1: [6.0=1000, 7.0=2000].
+        assert_eq!(data[0], 1000.);
+        assert_eq!(data[1], 2000.);
+        assert!(data[2].is_nan());
+        assert!(data[5].is_nan());
+        assert_eq!(data[6], 1000.);
+        assert_eq!(data[7], 2000.);
+
+        let both_limits = ConversionLimits {
+            output_layout: OutputLayout::Both,
+            ..ConversionLimits::default()
+        };
+        let both = persist_decoded(
+            &decoded,
+            source(),
+            &base.0,
+            &both_limits,
+            CancellationToken::default(),
+            |_| {},
+        )
+        .unwrap();
+        let names: Vec<&str> = both
+            .manifest
+            .files
+            .iter()
+            .map(|f| f.file_name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "system-01-combined.ld",
+                "system-01-segment-0001.ld",
+                "system-01-segment-0002.ld",
+            ]
+        );
+        assert!(both.manifest.files[0].combined);
+        assert!(!both.manifest.files[1].combined);
+        assert!(!both.manifest.files[2].combined);
+
+        // Single-segment system in Both mode does not duplicate the file.
+        let mut single = decoded;
+        single.telemetry.systems[0].segments.truncate(1);
+        let both_single = persist_decoded(
+            &single,
+            source(),
+            &base.0,
+            &both_limits,
+            CancellationToken::default(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(both_single.manifest.files.len(), 1);
+        assert_eq!(
+            both_single.manifest.files[0].file_name,
+            "system-01-segment-0001.ld"
+        );
+        assert!(!both_single.manifest.files[0].combined);
     }
 
     #[test]

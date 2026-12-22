@@ -19,7 +19,7 @@ const MAX_TEXT_NODE_BYTES: usize = 1024 * 1024;
 const MAX_OWNED_TEXT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_LABEL_COPIES: usize = 1_000_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ValueType {
     F32,
     U32,
