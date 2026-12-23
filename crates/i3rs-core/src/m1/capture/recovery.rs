@@ -1,5 +1,7 @@
 //! Restart whole records on fresh sessions; never replay a stateful UPLOAD.
 
+use std::collections::BTreeMap;
+
 use sha2::{Digest, Sha256};
 
 use super::super::xcp::{AddressGranularity, ByteOrder};
@@ -15,20 +17,69 @@ pub(super) struct RecoverySettings {
 pub(super) struct CommittedRecord {
     pub extension: u8,
     pub address: u32,
+    pub system: Option<u8>,
     pub length: usize,
     pub digest: [u8; 32],
     pub name: String,
 }
 
 impl CommittedRecord {
-    pub fn from_bytes(extension: u8, address: u32, name: String, bytes: &[u8]) -> Self {
+    pub fn from_bytes(
+        extension: u8,
+        address: u32,
+        system: Option<u8>,
+        name: String,
+        bytes: &[u8],
+    ) -> Self {
         Self {
             extension,
             address,
+            system,
             length: bytes.len(),
             digest: Sha256::digest(bytes).into(),
             name,
         }
+    }
+}
+
+/// Compact set of committed records retained for O(1) reconnect validation:
+/// all configuration records plus the first and last committed sector per system.
+#[derive(Default)]
+pub(super) struct CommittedValidationSet {
+    pub configs: Vec<CommittedRecord>,
+    pub sector_boundaries: BTreeMap<u8, (CommittedRecord, Option<CommittedRecord>)>,
+}
+
+impl CommittedValidationSet {
+    pub fn push(&mut self, record: CommittedRecord) {
+        match record.system {
+            None => self.configs.push(record),
+            Some(system) => match self.sector_boundaries.get_mut(&system) {
+                Some((_, last)) => *last = Some(record),
+                None => {
+                    self.sector_boundaries.insert(system, (record, None));
+                }
+            },
+        }
+    }
+
+    pub fn extend(&mut self, other: Self) {
+        self.configs.extend(other.configs);
+        for (system, (first, last)) in other.sector_boundaries {
+            self.push(first);
+            if let Some(last) = last {
+                self.push(last);
+            }
+            let _ = system;
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &CommittedRecord> {
+        self.configs.iter().chain(
+            self.sector_boundaries
+                .values()
+                .flat_map(|(first, last)| std::iter::once(first).chain(last.iter())),
+        )
     }
 }
 
@@ -38,7 +89,7 @@ pub(super) struct RecoveringReader<'a> {
     initial: PreparedInspection,
     limits: &'a CaptureLimits,
     settings: RecoverySettings,
-    committed: Vec<CommittedRecord>,
+    committed: CommittedValidationSet,
     attempts: u8,
     fast_upload: Option<bool>,
     fast_upload_params: Option<(ByteOrder, u16, AddressGranularity)>,
@@ -61,7 +112,7 @@ impl<'a> RecoveringReader<'a> {
             initial,
             limits,
             settings,
-            committed: Vec::new(),
+            committed: CommittedValidationSet::default(),
             attempts: 0,
             fast_upload: if limits.fast_upload && limits.max_reconnects != 0 {
                 None
@@ -191,9 +242,10 @@ impl<'a> RecoveringReader<'a> {
         diagnostics: &mut Vec<String>,
         progress: &mut impl FnMut(CaptureProgress),
     ) -> Result<(), CaptureErrorKind> {
-        // Drain any in-flight background writes so every committed record has
-        // its exact SHA-256 digest before source validation runs, and surface
-        // any disk write failure immediately instead of reconnecting.
+        // Drain any in-flight background writes so configuration records and
+        // boundary committed sectors have exact SHA-256 digests before source
+        // validation runs, and surface any disk write failure immediately
+        // instead of reconnecting.
         self.committed.extend(writer.flush()?);
         loop {
             check_cancelled(&self.settings.cancellation)?;
@@ -201,7 +253,7 @@ impl<'a> RecoveringReader<'a> {
                 return Err(CaptureErrorKind::RecoveryExhausted(self.attempts));
             }
             self.attempts += 1;
-            diagnostics.push(format!("Recovery attempt {}/{}: reconnecting, rechecking permissions and comparing saved source records", self.attempts, self.limits.max_reconnects));
+            diagnostics.push(format!("Recovery attempt {}/{}: reconnecting, rechecking permissions, configuration, and boundary committed sectors", self.attempts, self.limits.max_reconnects));
             let mut report = position.clone();
             report.stage = CaptureStage::Reconnecting;
             report.bytes = self.budget.used;
@@ -305,7 +357,7 @@ impl<'a> RecoveringReader<'a> {
             &self.settings.systems,
             self.limits.max_sectors,
         )?;
-        for record in &self.committed {
+        for record in self.committed.iter() {
             check_cancelled(&self.settings.cancellation)?;
             let remaining_budget = self.budget.limit.saturating_sub(self.budget.used);
             let fast = record.extension != 0x26 && self.fast_upload == Some(true);

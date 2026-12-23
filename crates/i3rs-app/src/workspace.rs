@@ -1113,11 +1113,25 @@ pub(crate) fn restore_track_sections(workspace: &WorkspaceFile, shared: &mut Sha
                 }
             }
         }
-        if let Some(analysis) = workspace
+        let matched_analysis = workspace
             .recording_analyses
             .get(shared.recording_key())
             .cloned()
-        {
+            .or_else(|| {
+                if !workspace
+                    .recording_analyses
+                    .keys()
+                    .any(|k| k.starts_with("ld:"))
+                {
+                    return None;
+                }
+                let ld = shared.ld_file.as_ref()?;
+                let legacy_key = ld.legacy_recording_id();
+                let analysis = workspace.recording_analyses.get(legacy_key)?.clone();
+                shared.recording_analyses.remove(legacy_key);
+                Some(analysis)
+            });
+        if let Some(analysis) = matched_analysis {
             let applied = shared.apply_recording_analysis(analysis);
             if let Err(error) = applied {
                 shared.message(error);
@@ -1168,11 +1182,19 @@ pub fn load_workspace(
     // A newly opened export owns its selected range. A previous recording's
     // workbook index must not replace that identity, or become an invalid Main.
     let saved_main = main.filter(|i| *i < shared.laps.len());
-    let incoming_main = if workspace.carried_layout
-        || !workspace
+    let has_workspace_analysis = workspace
+        .recording_analyses
+        .contains_key(shared.recording_key())
+        || (workspace
             .recording_analyses
-            .contains_key(shared.recording_key())
-    {
+            .keys()
+            .any(|k| k.starts_with("ld:"))
+            && shared.ld_file.as_ref().is_some_and(|ld| {
+                workspace
+                    .recording_analyses
+                    .contains_key(ld.legacy_recording_id())
+            }));
+    let incoming_main = if workspace.carried_layout || !has_workspace_analysis {
         shared.current_analysis().and_then(|a| {
             a.selected_range
                 .as_ref()

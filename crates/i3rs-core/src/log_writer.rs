@@ -32,7 +32,7 @@ pub fn encode_log(
     selection: Option<OutputPlan>,
 ) -> Result<(Vec<u8>, RecordingAnalysis), String> {
     analysis.validate()?;
-    if analysis.recording != ld.recording_id()
+    if !ld.matches_recording_id(&analysis.recording)
         || (analysis.duration - ld.duration_secs()).abs() > 1e-6
     {
         return Err("Analysis does not belong to this log".into());

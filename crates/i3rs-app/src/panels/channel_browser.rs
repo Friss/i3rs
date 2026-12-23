@@ -75,9 +75,9 @@ pub fn show_standalone(ui: &mut egui::Ui, shared: &mut SharedState) {
                     }
                 }
 
-                let generated: Vec<_> = shared
-                    .channel_catalog()
-                    .into_iter()
+                let catalog = shared.cached_channel_catalog();
+                let generated: Vec<_> = catalog
+                    .iter()
                     .filter(|c| {
                         matches!(
                             c.key,

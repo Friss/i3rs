@@ -725,3 +725,150 @@ fn boundary_growth_past_max_sectors_during_recovery_reports_source_changed() {
     assert_eq!(saved.state, CaptureState::Inconsistent);
     let _ = device.finish();
 }
+
+#[test]
+fn reconnect_revalidates_only_config_and_boundary_sectors_on_multisector_capture() {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MultiFault {
+        LostOnLast,
+        FirstMutated,
+        LastMutated,
+    }
+    for fault in [
+        MultiFault::LostOnLast,
+        MultiFault::FirstMutated,
+        MultiFault::LastMutated,
+    ] {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(25)))
+            .unwrap();
+        let endpoint = socket.local_addr().unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let observed = events.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let mut sessions = HashMap::new();
+            let mut selected: HashMap<SocketAddr, MockSelection> = HashMap::new();
+            let mut poisoned_peers = HashSet::new();
+            let mut input = [0; 1024];
+            while !stopped.load(Ordering::SeqCst) {
+                let (n, peer) = match socket.recv_from(&mut input) {
+                    Ok(v) => v,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => panic!("mock socket: {e}"),
+                };
+                let frame = decode_datagram(&input[..n]).unwrap()[0];
+                let command = frame.payload;
+                observed.lock().unwrap().push(Event {
+                    peer,
+                    command: command.to_vec(),
+                });
+                let next_session = sessions.len() + 1;
+                let session = *sessions.entry(peer).or_insert(next_session);
+                let response = match command[0] {
+                    0xff => vec![0xff, 0, 0, 64, 64, 0],
+                    0xfe => vec![0xff],
+                    0xf6 => {
+                        let ext = command[3];
+                        let addr = u32::from_le_bytes(command[4..8].try_into().unwrap());
+                        let bytes = match (ext, addr) {
+                            (0x26, LOG_INFO_SELECTOR) => info(6),
+                            (0x26, PERMISSIONS_SELECTOR) => permissions(true),
+                            (0x27, 0) => record(0x0200_0020, 0, &[7; 128]),
+                            (0x2a, 0) => record(0x0200_0046, 0, &[9; 128]),
+                            (0x25, sector @ 0..=5) => {
+                                let fill = if session > 1
+                                    && ((fault == MultiFault::FirstMutated && sector == 5)
+                                        || (fault == MultiFault::LastMutated && sector == 1))
+                                {
+                                    99
+                                } else {
+                                    sector as u8
+                                };
+                                record(0x0200_004c, 0, &[fill; 256])
+                            }
+                            other => panic!("unexpected selector {other:?}"),
+                        };
+                        selected.insert(peer, ((ext, addr), bytes, 0));
+                        vec![0xff]
+                    }
+                    0xf5 => {
+                        let (key, bytes, offset) = selected.get_mut(&peer).unwrap();
+                        let count = usize::from(command[1]);
+                        let prev = *offset;
+                        let end = prev + count;
+                        let mut reply = vec![0xff];
+                        reply.extend_from_slice(&bytes[prev..end]);
+                        *offset = end;
+                        if session == 1 && *key == (0x25, 0) && prev >= 75 {
+                            poisoned_peers.insert(peer);
+                            continue;
+                        }
+                        let _ = &poisoned_peers;
+                        reply
+                    }
+                    opcode => panic!("unexpected command 0x{opcode:02x}"),
+                };
+                socket
+                    .send_to(&encode_frame(frame.counter, &response).unwrap(), peer)
+                    .unwrap();
+            }
+        });
+        let base = TestDirectory::new();
+        let outcome = download_raw(
+            endpoint,
+            vec![0],
+            &base.0,
+            &CaptureLimits {
+                fast_upload: false,
+                ..Default::default()
+            },
+            Duration::from_millis(80),
+            CancellationToken::default(),
+            |_| {},
+        );
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        let events = Arc::try_unwrap(events).unwrap().into_inner().unwrap();
+        match fault {
+            MultiFault::LostOnLast => {
+                let result = outcome.unwrap();
+                assert_eq!(result.manifest.state, CaptureState::Complete);
+                for sector in 0..=5 {
+                    let path = result
+                        .directory
+                        .join(format!("system-00-sector-{sector:010}.mo"));
+                    assert_eq!(
+                        fs::read(path).unwrap(),
+                        record(0x0200_004c, 0, &[sector as u8; 256])
+                    );
+                }
+                // Sectors download in descending order (5, 4, 3, 2, 1, 0):
+                // config (0x27, 0x2a), first committed (5), and last committed (1) are re-read.
+                // Middle committed sectors (4, 3, 2) are NOT re-downloaded on reconnect.
+                assert!(selector_count(&events, 0x27, 0) >= 2);
+                assert!(selector_count(&events, 0x2a, 0) >= 2);
+                assert_eq!(selector_count(&events, 0x25, 5), 2);
+                assert_eq!(selector_count(&events, 0x25, 1), 2);
+                assert_eq!(selector_count(&events, 0x25, 4), 1);
+                assert_eq!(selector_count(&events, 0x25, 3), 1);
+                assert_eq!(selector_count(&events, 0x25, 2), 1);
+            }
+            MultiFault::FirstMutated | MultiFault::LastMutated => {
+                let err = outcome.unwrap_err();
+                assert!(matches!(err.kind, CaptureErrorKind::SourceChanged(_)));
+                let saved = manifest(&err.bundle_directory.unwrap());
+                assert_eq!(saved.state, CaptureState::Inconsistent);
+            }
+        }
+    }
+}

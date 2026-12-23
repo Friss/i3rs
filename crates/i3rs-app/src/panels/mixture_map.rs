@@ -10,10 +10,13 @@ use eframe::egui;
 use crate::state::{ChannelId, PlottedChannel, SharedState};
 
 use super::utils::{
-    DisplayTransformFingerprint, build_plotted_channel_info, create_plotted_channel,
-    display_transform_fingerprint, refresh_plotted_channel, resolve_plotted_channel_display_meta,
-    segmented_channel_button, show_plotted_channel_display_menu,
+    DisplayTransformFingerprint, create_plotted_channel, display_transform_fingerprint,
+    refresh_plotted_channel, resolve_plotted_channel_display_meta,
+    resolve_plotted_channel_interpolation, segmented_channel_button,
+    show_plotted_channel_display_menu,
 };
+
+const MIXTURE_MAX_GRID_DIM: usize = 1_024;
 
 #[derive(PartialEq)]
 struct HeatmapFingerprint {
@@ -37,6 +40,76 @@ struct HeatmapCache {
     heatmap: Heatmap,
 }
 
+#[derive(PartialEq)]
+struct MixtureScatterDisplayKey {
+    generation: u64,
+    color_bands: ColorBands,
+    grid_w: usize,
+    grid_h: usize,
+}
+
+struct CachedMixtureScatter {
+    key: MixtureScatterDisplayKey,
+    band_counts: Vec<usize>,
+    /// Normalized `(u, v)` in `[0.0, 1.0]` plus band index `u8`, in chronological draw order.
+    points: Vec<(f32, f32, u8)>,
+}
+
+#[derive(PartialEq)]
+struct MixtureTrendKey {
+    generation: u64,
+    color_bands: ColorBands,
+    trend_width_bits: u64,
+}
+
+struct CachedMixtureTrends {
+    key: MixtureTrendKey,
+    rows: Vec<Vec<i3rs_core::distribution::XIntervalAverage>>,
+}
+
+#[derive(PartialEq)]
+struct MixtureOverlayEntryKey {
+    recording: String,
+    x_ptr: usize,
+    x_len: usize,
+    y_ptr: usize,
+    y_len: usize,
+    v_ptr: usize,
+    v_len: usize,
+    range_bits: (u64, u64),
+    filter_key: String,
+}
+
+#[derive(PartialEq)]
+struct MixtureOverlayKey {
+    overlays: Vec<MixtureOverlayEntryKey>,
+    bins: usize,
+    delay_bits: u64,
+    minimum_y_bits: Option<u64>,
+    gear_filter: String,
+    color_bands: ColorBands,
+    show_trends: bool,
+    trend_width_bits: u64,
+    main_x_bounds: (u64, u64),
+    main_y_bounds: (u64, u64),
+    grid_w: usize,
+    grid_h: usize,
+}
+
+struct CachedMixtureOverlay {
+    label: String,
+    color: egui::Color32,
+    range: (f64, f64),
+    map: Heatmap,
+    display_points: Vec<(f32, f32, u8)>,
+    trends: Vec<Vec<i3rs_core::distribution::XIntervalAverage>>,
+}
+
+struct CachedMixtureOverlays {
+    key: MixtureOverlayKey,
+    entries: Vec<CachedMixtureOverlay>,
+}
+
 pub struct MixtureMapPanel {
     pub band_presentation: super::distribution::BandPresentation,
     pub show_trends: bool,
@@ -58,7 +131,11 @@ pub struct MixtureMapPanel {
     pub sensor_delay: f64,
     pub minimum_y: Option<f64>,
     pub color_bands: ColorBands,
+    generation: u64,
     cache: Option<Box<HeatmapCache>>,
+    scatter_display_cache: Option<CachedMixtureScatter>,
+    trend_cache: Option<CachedMixtureTrends>,
+    overlay_cache: Option<CachedMixtureOverlays>,
 }
 
 impl MixtureMapPanel {
@@ -79,7 +156,11 @@ impl MixtureMapPanel {
             sensor_delay: 0.0,
             minimum_y: None,
             color_bands: ColorBands::default(),
+            generation: 0,
             cache: None,
+            scatter_display_cache: None,
+            trend_cache: None,
+            overlay_cache: None,
         }
     }
 
@@ -87,7 +168,14 @@ impl MixtureMapPanel {
         self.x_channel = None;
         self.y_channel = None;
         self.value_channel = None;
+        self.clear_caches();
+    }
+
+    fn clear_caches(&mut self) {
         self.cache = None;
+        self.scatter_display_cache = None;
+        self.trend_cache = None;
+        self.overlay_cache = None;
     }
 
     fn add_channel(&mut self, channel_id: ChannelId, shared: &SharedState) {
@@ -153,7 +241,7 @@ impl MixtureMapPanel {
             }
             if clear_x {
                 self.x_channel = None;
-                self.cache = None;
+                self.clear_caches();
             }
 
             ui.label("Y:");
@@ -175,7 +263,7 @@ impl MixtureMapPanel {
             }
             if clear_y {
                 self.y_channel = None;
-                self.cache = None;
+                self.clear_caches();
             }
 
             ui.label("Value:");
@@ -198,7 +286,7 @@ impl MixtureMapPanel {
             }
             if clear_value {
                 self.value_channel = None;
-                self.cache = None;
+                self.clear_caches();
             }
 
             ui.label("Bins:");
@@ -243,7 +331,7 @@ impl MixtureMapPanel {
         {
             shared
                 .plotted_channel_registry
-                .push(build_plotted_channel_info(pc, shared));
+                .push(super::utils::build_plotted_channel_info(pc, shared));
         }
 
         let (Some(x_ch), Some(y_ch), Some(v_ch)) =
@@ -319,14 +407,15 @@ impl MixtureMapPanel {
             v_ch.display_offset,
         );
 
+        let policies = [
+            resolve_plotted_channel_interpolation(x_ch, shared),
+            resolve_plotted_channel_interpolation(y_ch, shared),
+            resolve_plotted_channel_interpolation(v_ch, shared),
+        ];
         let zoom_key = Some((t0.to_bits(), t1.to_bits()));
         let fingerprint = HeatmapFingerprint {
             filter: format!("{}:{:?}", filter.key, self.gear_filter),
-            policies: [
-                build_plotted_channel_info(x_ch, shared).interpolation,
-                build_plotted_channel_info(y_ch, shared).interpolation,
-                build_plotted_channel_info(v_ch, shared).interpolation,
-            ],
+            policies,
             x_data_ptr: x_ch.data.as_ptr() as usize,
             y_data_ptr: y_ch.data.as_ptr() as usize,
             value_data_ptr: v_ch.data.as_ptr() as usize,
@@ -363,11 +452,7 @@ impl MixtureMapPanel {
                 y_axis.fixed_range,
                 self.sensor_delay,
                 self.minimum_y,
-                [
-                    build_plotted_channel_info(x_ch, shared).interpolation,
-                    build_plotted_channel_info(y_ch, shared).interpolation,
-                    build_plotted_channel_info(v_ch, shared).interpolation,
-                ],
+                policies,
                 |t| {
                     filter.includes(t)
                         && (!self.gear_filter.enabled
@@ -378,48 +463,124 @@ impl MixtureMapPanel {
                                     .unwrap_or(false)))
                 },
             );
+            self.generation = self.generation.wrapping_add(1);
             self.cache = Some(Box::new(HeatmapCache {
                 fingerprint,
                 heatmap,
             }));
+            self.scatter_display_cache = None;
+            self.trend_cache = None;
         }
+        let heatmap_generation = self.generation;
+        let heatmap = &self.cache.as_ref().unwrap().heatmap;
         let overlays =
             crate::comparison::overlay_populations(shared, &[x_ch, y_ch, v_ch], &self.filter);
-        let mut overlay_maps = Vec::new();
-        for overlay in overlays {
-            let x = &overlay.channels[0];
-            let y = &overlay.channels[1];
-            let v = &overlay.channels[2];
-            let rpm: Vec<_> = x.data.iter().map(|n| x.transform_value(*n)).collect();
-            let mask = i3rs_core::distribution::gear_filter_mask(&rpm, x.freq, self.gear_filter);
-            let map = compute_heatmap_filtered_with_policies(
-                (&x.data, x.freq, x.display_scale, x.display_offset),
-                (&y.data, y.freq, y.display_scale, y.display_offset),
-                (&v.data, v.freq, v.display_scale, v.display_offset),
-                x.freq,
-                overlay.range,
-                self.bins,
-                axis_config(&y.name, &y.unit, y.dec_places).fixed_range,
-                self.sensor_delay,
-                self.minimum_y,
-                [x.interpolation, y.interpolation, v.interpolation],
-                |t| {
-                    overlay.filter.includes(t)
-                        && (!self.gear_filter.enabled
-                            || (matches!(
-                                x.unit.to_lowercase().as_str(),
-                                "rpm" | "r/min" | "1/min"
-                            ) && mask
-                                .get((t * x.freq).round() as usize)
-                                .copied()
-                                .unwrap_or(false)))
-                },
-            );
+        let available_preview = ui.available_rect_before_wrap();
+        let margin = 50.0;
+        let preview_w = (available_preview.width() - margin - 145.0).max(1.0);
+        let preview_h = (available_preview.height() - 24.0 - margin).max(1.0);
+        let preview_grid_w = (preview_w.ceil() as usize).clamp(1, MIXTURE_MAX_GRID_DIM);
+        let preview_grid_h = (preview_h.ceil() as usize).clamp(1, MIXTURE_MAX_GRID_DIM);
+        let overlay_key = MixtureOverlayKey {
+            overlays: overlays
+                .iter()
+                .map(|o| MixtureOverlayEntryKey {
+                    recording: o.recording.clone(),
+                    x_ptr: o.channels[0].data.as_ptr() as usize,
+                    x_len: o.channels[0].data.len(),
+                    y_ptr: o.channels[1].data.as_ptr() as usize,
+                    y_len: o.channels[1].data.len(),
+                    v_ptr: o.channels[2].data.as_ptr() as usize,
+                    v_len: o.channels[2].data.len(),
+                    range_bits: (o.range.0.to_bits(), o.range.1.to_bits()),
+                    filter_key: o.filter.key.clone(),
+                })
+                .collect(),
+            bins: self.bins,
+            delay_bits: self.sensor_delay.to_bits(),
+            minimum_y_bits: self.minimum_y.map(f64::to_bits),
+            gear_filter: format!("{:?}", self.gear_filter),
+            color_bands: self.color_bands,
+            show_trends: self.show_trends,
+            trend_width_bits: self.trend_width.to_bits(),
+            main_x_bounds: (heatmap.x_min.to_bits(), heatmap.x_max.to_bits()),
+            main_y_bounds: (heatmap.y_min.to_bits(), heatmap.y_max.to_bits()),
+            grid_w: preview_grid_w,
+            grid_h: preview_grid_h,
+        };
+        if self
+            .overlay_cache
+            .as_ref()
+            .is_none_or(|c| c.key != overlay_key)
+        {
+            let entries = overlays
+                .iter()
+                .map(|overlay| {
+                    let x = &overlay.channels[0];
+                    let y = &overlay.channels[1];
+                    let v = &overlay.channels[2];
+                    let rpm: Vec<_> = x.data.iter().map(|n| x.transform_value(*n)).collect();
+                    let mask =
+                        i3rs_core::distribution::gear_filter_mask(&rpm, x.freq, self.gear_filter);
+                    let map = compute_heatmap_filtered_with_policies(
+                        (&x.data, x.freq, x.display_scale, x.display_offset),
+                        (&y.data, y.freq, y.display_scale, y.display_offset),
+                        (&v.data, v.freq, v.display_scale, v.display_offset),
+                        x.freq,
+                        overlay.range,
+                        self.bins,
+                        axis_config(&y.name, &y.unit, y.dec_places).fixed_range,
+                        self.sensor_delay,
+                        self.minimum_y,
+                        [x.interpolation, y.interpolation, v.interpolation],
+                        |t| {
+                            overlay.filter.includes(t)
+                                && (!self.gear_filter.enabled
+                                    || (matches!(
+                                        x.unit.to_lowercase().as_str(),
+                                        "rpm" | "r/min" | "1/min"
+                                    ) && mask
+                                        .get((t * x.freq).round() as usize)
+                                        .copied()
+                                        .unwrap_or(false)))
+                        },
+                    );
+                    let display_points = build_dedup_mixture_points(
+                        &map.triples,
+                        (heatmap.x_min, heatmap.x_max),
+                        (heatmap.y_min, heatmap.y_max),
+                        self.color_bands,
+                        preview_grid_w,
+                        preview_grid_h,
+                        true,
+                    )
+                    .1;
+                    let trends = if self.show_trends {
+                        band_trends(&map, self.color_bands, self.trend_width)
+                    } else {
+                        Vec::new()
+                    };
+                    CachedMixtureOverlay {
+                        label: overlay.label.clone(),
+                        color: overlay.color,
+                        range: overlay.range,
+                        map,
+                        display_points,
+                        trends,
+                    }
+                })
+                .collect();
+            self.overlay_cache = Some(CachedMixtureOverlays {
+                key: overlay_key,
+                entries,
+            });
+        }
+        let overlay_entries = &self.overlay_cache.as_ref().unwrap().entries;
+        for entry in overlay_entries {
             ui.colored_label(
-                overlay.color,
-                format!("{} · {} samples", overlay.label, map.triples.len()),
+                entry.color,
+                format!("{} · {} samples", entry.label, entry.map.triples.len()),
             );
-            overlay_maps.push((map, overlay.color, overlay.label, overlay.range));
         }
         if shared
             .comparisons
@@ -430,8 +591,6 @@ impl MixtureMapPanel {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
-        let heatmap = &self.cache.as_ref().unwrap().heatmap;
-
         let x_axis = axis_config(&x_name, &x_unit, x_dec_places);
         let y_axis = axis_config(&y_name, &y_unit, y_dec_places);
 
@@ -446,6 +605,20 @@ impl MixtureMapPanel {
                 self.color_bands.controls(ui);
             }
         });
+        let main_trends: &[Vec<i3rs_core::distribution::XIntervalAverage>] = if self.show_trends {
+            let key = MixtureTrendKey {
+                generation: heatmap_generation,
+                color_bands: self.color_bands,
+                trend_width_bits: self.trend_width.to_bits(),
+            };
+            if self.trend_cache.as_ref().is_none_or(|c| c.key != key) {
+                let rows = band_trends(heatmap, self.color_bands, self.trend_width);
+                self.trend_cache = Some(CachedMixtureTrends { key, rows });
+            }
+            &self.trend_cache.as_ref().unwrap().rows
+        } else {
+            &[]
+        };
         ui.collapsing("Load band trends / averages", |ui| {
             ui.checkbox(&mut self.show_trends, "Show band means by X interval");
             ui.horizontal(|ui| {
@@ -454,10 +627,7 @@ impl MixtureMapPanel {
             });
             if self.show_trends {
                 let mut csv = String::new();
-                for (band, rows) in band_trends(heatmap, self.color_bands, self.trend_width)
-                    .iter()
-                    .enumerate()
-                {
+                for (band, rows) in main_trends.iter().enumerate() {
                     csv.push_str(&i3rs_core::distribution::x_interval_csv(
                         &format!(
                             "{} · {} · {} {}",
@@ -473,16 +643,18 @@ impl MixtureMapPanel {
                         csv.is_empty(),
                     ));
                 }
-                for (map, _, label, range) in &overlay_maps {
-                    for (band, rows) in band_trends(map, self.color_bands, self.trend_width)
-                        .iter()
-                        .enumerate()
-                    {
+                for entry in overlay_entries {
+                    for (band, rows) in entry.trends.iter().enumerate() {
                         csv.push_str(&i3rs_core::distribution::x_interval_csv(
-                            &format!("{} · {} · {}", label, y_name, self.color_bands.label(band)),
+                            &format!(
+                                "{} · {} · {}",
+                                entry.label,
+                                y_name,
+                                self.color_bands.label(band)
+                            ),
                             &x_unit,
                             &y_unit,
-                            *range,
+                            entry.range,
                             rows,
                             false,
                         ));
@@ -492,7 +664,6 @@ impl MixtureMapPanel {
             }
         });
         let available = ui.available_rect_before_wrap();
-        let margin = 50.0;
         let plot_rect = egui::Rect::from_min_max(
             egui::pos2(available.min.x + margin, available.min.y + 24.0),
             egui::pos2(available.max.x - 145.0, available.max.y - margin),
@@ -517,26 +688,61 @@ impl MixtureMapPanel {
                         * plot_rect.height(),
             )
         };
-        let mut band_counts = vec![0_usize; self.color_bands.len()];
+        let norm_to_screen = |u: f32, v: f32| {
+            egui::pos2(
+                plot_rect.left() + u * plot_rect.width(),
+                plot_rect.bottom() - v * plot_rect.height(),
+            )
+        };
+        let grid_w = (plot_rect.width().ceil() as usize).clamp(1, MIXTURE_MAX_GRID_DIM);
+        let grid_h = (plot_rect.height().ceil() as usize).clamp(1, MIXTURE_MAX_GRID_DIM);
+        let band_count = self.color_bands.len();
+        let band_colors: Vec<egui::Color32> = (0..band_count)
+            .map(|b| self.band_presentation.color(self.color_bands, b))
+            .collect();
+        let band_visible: Vec<bool> = (0..band_count)
+            .map(|b| self.band_presentation.visible(b))
+            .collect();
         let cell_w = plot_rect.width() / self.bins as f32;
         let cell_h = plot_rect.height() / self.bins as f32;
         let legend_steps = legend_step_count(&v_unit, heatmap.value_range);
 
-        if self.scatter_mode {
-            for &(x, y, value, _) in &heatmap.triples {
-                let band = self.color_bands.index(value);
-                band_counts[band] += 1;
-                if y < heatmap.y_min || y > heatmap.y_max {
-                    continue;
-                }
-                if self.band_presentation.visible(band) {
-                    painter.circle_filled(
-                        to_screen(x, y),
-                        1.75,
-                        self.band_presentation.color(self.color_bands, band),
-                    );
+        let scatter_counts: Vec<usize>;
+        let band_counts: &[usize] = if self.scatter_mode {
+            let key = MixtureScatterDisplayKey {
+                generation: heatmap_generation,
+                color_bands: self.color_bands,
+                grid_w,
+                grid_h,
+            };
+            if self
+                .scatter_display_cache
+                .as_ref()
+                .is_none_or(|c| c.key != key)
+            {
+                let (counts, points) = build_dedup_mixture_points(
+                    &heatmap.triples,
+                    (heatmap.x_min, heatmap.x_max),
+                    (heatmap.y_min, heatmap.y_max),
+                    self.color_bands,
+                    grid_w,
+                    grid_h,
+                    false,
+                );
+                self.scatter_display_cache = Some(CachedMixtureScatter {
+                    key,
+                    band_counts: counts,
+                    points,
+                });
+            }
+            let display = self.scatter_display_cache.as_ref().unwrap();
+            for &(u, v, band) in &display.points {
+                let b = band as usize;
+                if band_visible.get(b).copied().unwrap_or(false) {
+                    painter.circle_filled(norm_to_screen(u, v), 1.75, band_colors[b]);
                 }
             }
+            &display.band_counts
         } else {
             for yi in 0..self.bins {
                 for xi in 0..self.bins {
@@ -563,32 +769,25 @@ impl MixtureMapPanel {
                     painter.rect_filled(cell_rect, 0.0, color);
                 }
             }
-        }
-        for (map, color, _, _) in &overlay_maps {
-            for &(x, y, value, _) in &map.triples {
-                if self
-                    .band_presentation
-                    .visible(self.color_bands.index(value))
-                    && x >= heatmap.x_min
-                    && x <= heatmap.x_max
-                    && y >= heatmap.y_min
-                    && y <= heatmap.y_max
-                {
-                    painter.circle_stroke(to_screen(x, y), 2.0, egui::Stroke::new(1., *color));
+            scatter_counts = Vec::new();
+            &scatter_counts
+        };
+        for entry in overlay_entries {
+            let stroke = egui::Stroke::new(1., entry.color);
+            for &(u, v, band) in &entry.display_points {
+                if band_visible.get(band as usize).copied().unwrap_or(false) {
+                    painter.circle_stroke(norm_to_screen(u, v), 2.0, stroke);
                 }
             }
         }
         if self.scatter_mode && self.show_trends {
             let clipped = painter.with_clip_rect(plot_rect);
-            let draw_trends = |map: &Heatmap| {
-                for (band, rows) in band_trends(map, self.color_bands, self.trend_width)
-                    .iter()
-                    .enumerate()
-                {
-                    if !self.band_presentation.visible(band) {
+            let draw_trends = |trend_rows: &[Vec<i3rs_core::distribution::XIntervalAverage>]| {
+                for (band, rows) in trend_rows.iter().enumerate() {
+                    if !band_visible.get(band).copied().unwrap_or(false) {
                         continue;
                     }
-                    let color = self.band_presentation.color(self.color_bands, band);
+                    let color = band_colors[band];
                     let points: Vec<_> = rows
                         .iter()
                         .map(|r| to_screen((r.lower + r.upper) / 2., r.mean_y))
@@ -610,9 +809,9 @@ impl MixtureMapPanel {
                     }
                 }
             };
-            draw_trends(heatmap);
-            for (map, _, _, _) in &overlay_maps {
-                draw_trends(map);
+            draw_trends(main_trends);
+            for entry in overlay_entries {
+                draw_trends(&entry.trends);
             }
         }
         painter.rect_stroke(
@@ -776,11 +975,7 @@ impl MixtureMapPanel {
                 (t0, t1),
                 self.sensor_delay,
                 self.minimum_y,
-                [
-                    build_plotted_channel_info(x_ch, shared).interpolation,
-                    build_plotted_channel_info(y_ch, shared).interpolation,
-                    build_plotted_channel_info(v_ch, shared).interpolation,
-                ],
+                policies,
             )
             && (heatmap.x_min..=heatmap.x_max).contains(&x_val)
             && (heatmap.y_min..=heatmap.y_max).contains(&y_val)
@@ -1427,6 +1622,44 @@ mod rate_policy_tests {
     }
 }
 
+/// Compute exact native band counts and pixel-deduplicated display points.
+/// Walks triples in reverse chronological order so the latest sample per `(band, px, py)`
+/// wins, then reverses back so painter overdraw order matches native chronological drawing.
+fn build_dedup_mixture_points(
+    triples: &[(f64, f64, f64, f64)],
+    (x_min, x_max): (f64, f64),
+    (y_min, y_max): (f64, f64),
+    color_bands: ColorBands,
+    grid_w: usize,
+    grid_h: usize,
+    clip_x: bool,
+) -> (Vec<usize>, Vec<(f32, f32, u8)>) {
+    let mut band_counts = vec![0_usize; color_bands.len()];
+    let grid_w = grid_w.clamp(1, MIXTURE_MAX_GRID_DIM);
+    let grid_h = grid_h.clamp(1, MIXTURE_MAX_GRID_DIM);
+    let mut seen = vec![0u32; grid_w * grid_h];
+    let mut out = Vec::with_capacity(triples.len().min(grid_w * 4));
+    for &(x, y, value, _) in triples.iter().rev() {
+        let band = color_bands.index(value);
+        band_counts[band] += 1;
+        if y < y_min || y > y_max || (clip_x && (x < x_min || x > x_max)) {
+            continue;
+        }
+        let u = normalized_fraction(x, x_min, x_max) as f32;
+        let v = normalized_fraction(y, y_min, y_max) as f32;
+        let px = ((u * grid_w as f32) as usize).min(grid_w - 1);
+        let py = ((v * grid_h as f32) as usize).min(grid_h - 1);
+        let cell = &mut seen[py * grid_w + px];
+        let mask = if band < 32 { 1u32 << band } else { 0 };
+        if mask == 0 || (*cell & mask) == 0 {
+            *cell |= mask;
+            out.push((u, v, band as u8));
+        }
+    }
+    out.reverse();
+    (band_counts, out)
+}
+
 fn band_trends(
     map: &Heatmap,
     bands: ColorBands,
@@ -1468,5 +1701,44 @@ mod band_trend_tests {
             trends.iter().flatten().map(|r| r.count).sum::<usize>(),
             map.triples.len()
         );
+    }
+
+    #[test]
+    fn dedup_mixture_points_preserves_band_counts_order_and_bounds_shapes() {
+        let bands = ColorBands::default();
+        // Same (x, y) in band 1, then band 11, then band 1 again:
+        // reverse dedup keeps latest band 11 and latest band 1, reversed back to [11, 1].
+        let overlapping = [
+            (1000.0, 1.0, 0.0, 0.0),
+            (1000.0, 1.0, 100.0, 1.0),
+            (1000.0, 1.0, 0.0, 2.0),
+        ];
+        let (counts, pts) = build_dedup_mixture_points(
+            &overlapping,
+            (0.0, 2000.0),
+            (0.0, 2.0),
+            bands,
+            200,
+            200,
+            false,
+        );
+        assert_eq!(counts[1], 2);
+        assert_eq!(counts[11], 1);
+        assert_eq!(pts.len(), 2);
+        assert_eq!(pts[0].2, 11);
+        assert_eq!(pts[1].2, 1);
+
+        let dense: Vec<_> = (0..200_000)
+            .map(|i| {
+                let x = ((i * 13) % 50) as f64;
+                let y = ((i * 29) % 50) as f64;
+                let v = ((i * 7) % 100) as f64;
+                (x, y, v, i as f64 * 0.001)
+            })
+            .collect();
+        let (counts, pts) =
+            build_dedup_mixture_points(&dense, (0.0, 50.0), (0.0, 50.0), bands, 500, 400, false);
+        assert_eq!(counts.iter().sum::<usize>(), 200_000);
+        assert!(pts.len() <= 50 * 50 * bands.len());
     }
 }

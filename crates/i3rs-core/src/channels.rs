@@ -1,6 +1,7 @@
 //! Portable channel references, source policies and analysis metadata.
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Interpolation {
@@ -171,11 +172,193 @@ impl Default for ChannelSettings {
 }
 
 pub fn normalized_name(name: &str) -> String {
-    name.to_lowercase()
-        .replace(['.', '_'], " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::with_capacity(name.len());
+    let mut pending_space = false;
+    for ch in name.chars() {
+        if ch == '.' || ch == '_' || ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        if ch.is_ascii() {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            for lower in ch.to_lowercase() {
+                if lower == '.' || lower == '_' || lower.is_whitespace() {
+                    if !out.is_empty() {
+                        pending_space = true;
+                    }
+                } else {
+                    if pending_space {
+                        out.push(' ');
+                        pending_space = false;
+                    }
+                    out.push(lower);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Pre-indexed channel resolver sharing the same matching and tie-breaking contract
+/// as [`ChannelSettings::resolve`].
+pub struct ChannelResolver {
+    catalog: Arc<[ChannelCandidate]>,
+    by_normalized_name: HashMap<String, Vec<usize>>,
+    aliases_by_normalized: HashMap<String, Vec<(String, Vec<String>)>>,
+    source_priorities: HashMap<String, i32>,
+}
+
+impl ChannelResolver {
+    pub fn new(
+        settings: &ChannelSettings,
+        extra_aliases: &HashMap<String, String>,
+        recording: &str,
+        catalog: Vec<ChannelCandidate>,
+    ) -> Self {
+        let source_priorities: HashMap<String, i32> = settings
+            .sources
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| (s.name.clone(), s.priority))
+            .collect();
+        let catalog: Arc<[ChannelCandidate]> = Arc::from(catalog);
+        let mut by_normalized_name: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, c) in catalog.iter().enumerate() {
+            if source_priorities.contains_key(&c.source)
+                && c.recording.as_deref().is_none_or(|r| r == recording)
+            {
+                by_normalized_name
+                    .entry(normalized_name(&c.name))
+                    .or_default()
+                    .push(idx);
+            }
+        }
+        let mut merged_aliases: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for (alias, targets) in &settings.aliases {
+            merged_aliases.insert(alias.as_str(), targets.clone());
+        }
+        for (alias, target) in extra_aliases {
+            merged_aliases
+                .entry(alias.as_str())
+                .or_insert_with(|| vec![target.clone()]);
+        }
+        let mut aliases_by_normalized: HashMap<String, Vec<(String, Vec<String>)>> = HashMap::new();
+        for (alias, targets) in merged_aliases {
+            aliases_by_normalized
+                .entry(normalized_name(alias))
+                .or_default()
+                .push((alias.to_string(), targets));
+        }
+        Self {
+            catalog,
+            by_normalized_name,
+            aliases_by_normalized,
+            source_priorities,
+        }
+    }
+
+    pub fn catalog(&self) -> &Arc<[ChannelCandidate]> {
+        &self.catalog
+    }
+
+    pub fn resolve(&self, reference: &ChannelReference, recording: &str) -> ChannelResolution {
+        self.resolve_inner(reference, recording, false)
+    }
+
+    pub fn resolve_derived_only(
+        &self,
+        reference: &ChannelReference,
+        recording: &str,
+    ) -> ChannelResolution {
+        self.resolve_inner(reference, recording, true)
+    }
+
+    fn resolve_inner(
+        &self,
+        reference: &ChannelReference,
+        recording: &str,
+        derived_only: bool,
+    ) -> ChannelResolution {
+        if reference
+            .recording
+            .as_deref()
+            .is_some_and(|r| r != recording)
+        {
+            return ChannelResolution::Unresolved {
+                reference: reference.clone(),
+                reason: "reference belongs to another recording".into(),
+            };
+        }
+        let fallback_targets = [reference.name.as_str()];
+        let alias_targets: Option<&[String]> = if reference.source.is_some() {
+            None
+        } else {
+            let norm_ref = normalized_name(&reference.name);
+            self.aliases_by_normalized
+                .get(&norm_ref)
+                .and_then(|entries| {
+                    entries
+                        .iter()
+                        .min_by_key(|(name, _)| (name.as_str() != reference.name, name.as_str()))
+                        .map(|(_, targets)| targets.as_slice())
+                })
+        };
+        let target_count = alias_targets.map_or(fallback_targets.len(), |t| t.len());
+        for i in 0..target_count {
+            let target = alias_targets.map_or_else(|| fallback_targets[i], |t| t[i].as_str());
+            let (target_source, target_name) = target
+                .split_once("::")
+                .map_or((None, target), |(s, n)| (Some(s), n));
+            let normalized = normalized_name(target_name);
+            if let Some(indices) = self.by_normalized_name.get(&normalized) {
+                let selected = indices
+                    .iter()
+                    .map(|&idx| &self.catalog[idx])
+                    .filter(|c| {
+                        (!derived_only || matches!(c.key, ChannelKey::Derived(_)))
+                            && target_source.is_none_or(|s| s == c.source)
+                            && reference.source.as_deref().is_none_or(|s| s == c.source)
+                    })
+                    .min_by_key(|c| {
+                        (
+                            self.source_priorities
+                                .get(&c.source)
+                                .copied()
+                                .unwrap_or(i32::MAX),
+                            c.name != target_name,
+                            &c.source,
+                            &c.name,
+                        )
+                    });
+                if let Some(c) = selected {
+                    return ChannelResolution::Resolved {
+                        key: c.key.clone(),
+                        name: c.name.clone(),
+                        source: c.source.clone(),
+                    };
+                }
+            }
+        }
+        let tried = if let Some(targets) = alias_targets {
+            targets.join(", ")
+        } else {
+            reference.name.clone()
+        };
+        ChannelResolution::Unresolved {
+            reference: reference.clone(),
+            reason: format!(
+                "no enabled source for '{}' (tried {})",
+                reference.name, tried
+            ),
+        }
+    }
 }
 
 /// Deterministic matching: literal name first, then normalized name, then lexical order.
@@ -536,5 +719,111 @@ mod tests {
             serde_json::from_str::<ChannelSettings>(&json).unwrap(),
             settings
         );
+    }
+
+    #[test]
+    fn channel_resolver_matches_settings_resolve_across_aliases_sources_and_ties() {
+        let mut settings = ChannelSettings::default();
+        settings.aliases.insert(
+            "Spd".into(),
+            vec!["Missing".into(), "Logged::Vehicle Speed".into()],
+        );
+        settings
+            .aliases
+            .insert("spd".into(), vec!["User::Alt Speed".into()]);
+        settings
+            .aliases
+            .insert("Wheel_Speed".into(), vec!["Wheel Speed".into()]);
+        settings
+            .sources
+            .iter_mut()
+            .find(|s| s.name == "MoTeC")
+            .unwrap()
+            .enabled = false;
+        let mut extra_aliases: HashMap<String, String> = HashMap::new();
+        extra_aliases.insert("Spd".into(), "ShouldNotOverride".into());
+        extra_aliases.insert("RPM".into(), "Engine Speed".into());
+
+        let catalog = vec![
+            candidate("Vehicle Speed", "Logged", ChannelKey::Physical(1)),
+            candidate("Vehicle Speed", "User", ChannelKey::Derived(10)),
+            candidate("Alt Speed", "User", ChannelKey::Derived(11)),
+            candidate("Engine Speed", "Logged", ChannelKey::Physical(2)),
+            candidate("Engine.Speed", "Logged", ChannelKey::Physical(3)),
+            candidate("Engine Speed", "MoTeC", ChannelKey::Generated("ES".into())),
+            candidate("Wheel Speed", "Logged", ChannelKey::Physical(4)),
+            candidate("Wheel_Speed", "User", ChannelKey::Derived(12)),
+            ChannelCandidate {
+                name: "Scoped".into(),
+                source: "Log File".into(),
+                recording: Some("B".into()),
+                key: ChannelKey::Constant(0),
+            },
+        ];
+
+        let mut merged_settings = settings.clone();
+        for (k, v) in &extra_aliases {
+            merged_settings
+                .aliases
+                .entry(k.clone())
+                .or_insert_with(|| vec![v.clone()]);
+        }
+        let resolver = ChannelResolver::new(&settings, &extra_aliases, "A", catalog.clone());
+        let derived_catalog: Vec<_> = catalog
+            .iter()
+            .filter(|c| matches!(c.key, ChannelKey::Derived(_)))
+            .cloned()
+            .collect();
+
+        for (name, source, recording) in [
+            ("Spd", None, None),
+            ("spd", None, None),
+            ("SPD", None, None),
+            ("RPM", None, None),
+            ("Engine Speed", None, None),
+            ("Engine.Speed", None, None),
+            ("Engine Speed", Some("Logged"), None),
+            ("Engine Speed", Some("MoTeC"), None),
+            ("Wheel_Speed", None, None),
+            ("Wheel Speed", None, None),
+            ("Scoped", None, None),
+            ("Vehicle Speed", None, Some("B")),
+            ("Missing", None, None),
+        ] {
+            let r = ChannelReference {
+                name: name.into(),
+                source: source.map(str::to_string),
+                recording: recording.map(str::to_string),
+            };
+            assert_eq!(
+                resolver.resolve(&r, "A"),
+                merged_settings.resolve(&r, "A", &catalog),
+                "resolve mismatch for {r:?}"
+            );
+            assert_eq!(
+                resolver.resolve_derived_only(&r, "A"),
+                merged_settings.resolve(&r, "A", &derived_catalog),
+                "resolve_derived_only mismatch for {r:?}"
+            );
+        }
+
+        // Single-pass normalized_name matches the original definition across Unicode and punctuation.
+        for input in [
+            "",
+            "   ",
+            "Engine.Speed",
+            "a__b..c   d",
+            "  FOO._BAR\tBAZ  ",
+            "Temp °C",
+            "Ä_Ö.Ü",
+        ] {
+            let expected = input
+                .to_lowercase()
+                .replace(['.', '_'], " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert_eq!(normalized_name(input), expected, "for {input:?}");
+        }
     }
 }

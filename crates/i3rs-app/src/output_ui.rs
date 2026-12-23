@@ -176,7 +176,7 @@ impl OutputUi {
             if shared
                 .ld_file
                 .as_ref()
-                .is_none_or(|ld| ld.recording_id() != analysis.recording)
+                .is_none_or(|ld| !ld.matches_recording_id(&analysis.recording))
             {
                 self.browser_status = "Recording changed; refresh the index".into();
             } else if let Err(e) = shared.apply_recording_analysis(analysis) {
@@ -378,7 +378,7 @@ impl OutputUi {
     ) -> Result<(), String> {
         use crate::panels::graph::{LapOverlay, OverlaySession, OverlaySource};
         let ld = Arc::new(LdFile::open(&log.path)?);
-        if ld.recording_id() != log.analysis.recording {
+        if !ld.matches_recording_id(&log.analysis.recording) {
             return Err("Recording changed; refresh the index".into());
         }
         let analysis = shared
@@ -698,7 +698,8 @@ fn make_device_reference(
     bounds: (f64, f64),
 ) -> Result<i3rs_core::reference_lap::ReferenceLap, String> {
     analysis.validate()?;
-    if analysis.recording != ld.recording_id() || shared.recording_key() != ld.recording_id() {
+    if !ld.matches_recording_id(&analysis.recording) || shared.recording_key() != ld.recording_id()
+    {
         return Err("Reference analysis belongs to another recording".into());
     }
     let (data, rate, unit) = crate::comparison::evaluate_channel(shared, "MoTeC::Corr Dist")?;

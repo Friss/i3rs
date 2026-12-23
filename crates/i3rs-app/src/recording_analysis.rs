@@ -86,14 +86,27 @@ impl SharedState {
     pub(crate) fn migrate_current_analysis(&mut self) {
         let key = self.recording_key().to_string();
         let Some(ld) = &self.ld_file else { return };
-        let Some(mut analysis) = self.recording_analyses.get(&key).cloned() else {
+        let existing = self.recording_analyses.get(&key).cloned().or_else(|| {
+            if self.recording_analyses.keys().any(|k| k.starts_with("ld:")) {
+                let legacy_key = ld.legacy_recording_id().to_string();
+                self.recording_analyses.remove(&legacy_key)
+            } else {
+                None
+            }
+        });
+        let Some(mut analysis) = existing else {
             return;
         };
+        let was_legacy = analysis.recording != key;
         match analysis.migrate_sample_clock(ld) {
             Ok(true) => {
                 self.recording_analyses.insert(key, analysis);
             }
-            Ok(false) => {}
+            Ok(false) => {
+                if was_legacy {
+                    self.recording_analyses.insert(key, analysis);
+                }
+            }
             Err(error) => {
                 self.recording_analyses.remove(&key);
                 self.message(format!("Ignored saved recording analysis: {error}"));

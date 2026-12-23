@@ -8,8 +8,8 @@ use crate::state::{ChannelId, PlottedChannel, SharedState};
 use super::utils::{
     DisplayTransformFingerprint, build_plotted_channel_info, create_plotted_channel,
     display_transform_fingerprint, interp_at_time, refresh_plotted_channel,
-    resolve_plotted_channel_display_meta, segmented_channel_button,
-    show_plotted_channel_display_menu, transform_channel_value,
+    resolve_plotted_channel_display_meta, resolve_plotted_channel_interpolation,
+    segmented_channel_button, show_plotted_channel_display_menu, transform_channel_value,
 };
 
 #[derive(PartialEq)]
@@ -26,12 +26,110 @@ struct ScatterFingerprint {
     y_transform: DisplayTransformFingerprint,
 }
 
+const SCATTER_DEDUP_THRESHOLD: usize = 4_000;
+const SCATTER_MAX_GRID_DIM: usize = 2_048;
+
 struct ScatterCache {
     fingerprint: ScatterFingerprint,
     points: Vec<ScatterPoint>,
     plot_points: Vec<PlotPoint>,
     /// Unpadded ((x_min, x_max), (y_min, y_max)) of `plot_points`.
     data_bounds: Option<((f64, f64), (f64, f64))>,
+    regression: Option<Option<i3rs_core::distribution::Regression>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct IntervalCacheKey {
+    generation: u64,
+    width_bits: u64,
+    origin_bits: u64,
+}
+
+struct CachedIntervalAverages {
+    key: IntervalCacheKey,
+    rows: Vec<i3rs_core::distribution::XIntervalAverage>,
+}
+
+#[derive(PartialEq)]
+struct ColorBandCacheKey {
+    generation: u64,
+    color_data_ptr: usize,
+    color_data_len: usize,
+    color_freq_bits: u64,
+    color_interp: i3rs_core::Interpolation,
+    color_transform: DisplayTransformFingerprint,
+    color_bands: super::distribution::ColorBands,
+}
+
+struct CachedScatterColorBands {
+    key: ColorBandCacheKey,
+    generation: u64,
+    bands: Vec<Vec<PlotPoint>>,
+}
+
+#[derive(PartialEq)]
+struct ScatterOverlayEntryKey {
+    recording: String,
+    x_ptr: usize,
+    x_len: usize,
+    y_ptr: usize,
+    y_len: usize,
+    c_ptr: usize,
+    c_len: usize,
+    range_bits: (u64, u64),
+    filter_key: String,
+}
+
+type DensityGroups = Vec<(usize, Vec<PlotPoint>)>;
+
+#[derive(PartialEq)]
+struct ScatterOverlayKey {
+    overlays: Vec<ScatterOverlayEntryKey>,
+    color_bands: super::distribution::ColorBands,
+    show_regression: bool,
+    show_interval_averages: bool,
+    interval_width_bits: u64,
+    interval_origin_bits: u64,
+    main_data_bounds: Option<((u64, u64), (u64, u64))>,
+}
+
+struct CachedScatterOverlay {
+    label: String,
+    color: egui::Color32,
+    range: (f64, f64),
+    recording: String,
+    freq: f64,
+    trusted_ranges: Option<Vec<(f64, f64)>>,
+    points: Vec<ScatterPoint>,
+    plot_points: Vec<PlotPoint>,
+    fit: Option<i3rs_core::distribution::Regression>,
+    averages: Vec<i3rs_core::distribution::XIntervalAverage>,
+    bands: Option<Vec<Vec<PlotPoint>>>,
+    density_plain: Option<DensityGroups>,
+    density_bands: Option<Vec<DensityGroups>>,
+}
+
+struct CachedScatterOverlays {
+    key: ScatterOverlayKey,
+    entries: Vec<CachedScatterOverlay>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ScatterDisplayKey {
+    cache_generation: u64,
+    color_bands_generation: u64,
+    density: bool,
+    bounds_bits: [u64; 4],
+    grid_w: usize,
+    grid_h: usize,
+}
+
+struct CachedScatterDisplay {
+    key: ScatterDisplayKey,
+    plain_points: Vec<PlotPoint>,
+    band_points: Vec<Vec<PlotPoint>>,
+    density_plain: DensityGroups,
+    density_bands: Vec<DensityGroups>,
 }
 
 #[derive(Clone, Copy)]
@@ -64,7 +162,13 @@ pub struct ScatterPanel {
     pub bounds_padding_frac: f64,
     /// When true, the plot stays fixed to its computed bounds.
     pub lock_bounds: bool,
+    generation: u64,
+    color_band_generation: u64,
     cache: Option<ScatterCache>,
+    interval_cache: Option<CachedIntervalAverages>,
+    color_band_cache: Option<CachedScatterColorBands>,
+    overlay_cache: Option<CachedScatterOverlays>,
+    display_cache: Option<CachedScatterDisplay>,
 }
 
 impl ScatterPanel {
@@ -87,14 +191,28 @@ impl ScatterPanel {
             point_size: 1.5,
             bounds_padding_frac: 0.0,
             lock_bounds: false,
+            generation: 0,
+            color_band_generation: 0,
             cache: None,
+            interval_cache: None,
+            color_band_cache: None,
+            overlay_cache: None,
+            display_cache: None,
         }
     }
 
     pub fn clear_channels(&mut self) {
         self.x_channel = None;
         self.y_channel = None;
+        self.clear_caches();
+    }
+
+    fn clear_caches(&mut self) {
         self.cache = None;
+        self.interval_cache = None;
+        self.color_band_cache = None;
+        self.overlay_cache = None;
+        self.display_cache = None;
     }
 
     fn add_channel(&mut self, channel_id: ChannelId, shared: &SharedState) {
@@ -179,7 +297,7 @@ impl ScatterPanel {
             }
             if clear_x {
                 self.x_channel = None;
-                self.cache = None;
+                self.clear_caches();
             } else if sync_x_color {
                 self.sync_series_color_from_x();
             }
@@ -207,7 +325,7 @@ impl ScatterPanel {
             }
             if clear_y {
                 self.y_channel = None;
-                self.cache = None;
+                self.clear_caches();
             } else if sync_y_color {
                 self.sync_series_color_from_y();
             }
@@ -310,13 +428,12 @@ impl ScatterPanel {
         // Get time range for visible data
         let (t0, t1) = shared.analysis_range();
 
+        let x_interp = resolve_plotted_channel_interpolation(x_ch, shared);
+        let y_interp = resolve_plotted_channel_interpolation(y_ch, shared);
         let zoom_key = Some((t0.to_bits(), t1.to_bits()));
         let fingerprint = ScatterFingerprint {
             filter: filter.key.clone(),
-            policies: [
-                build_plotted_channel_info(x_ch, shared).interpolation,
-                build_plotted_channel_info(y_ch, shared).interpolation,
-            ],
+            policies: [x_interp, y_interp],
             x_data_ptr: x_ch.data.as_ptr() as usize,
             x_data_len: x_ch.data.len(),
             y_data_ptr: y_ch.data.as_ptr() as usize,
@@ -343,13 +460,19 @@ impl ScatterPanel {
             .collect();
             let plot_points: Vec<_> = points.iter().map(|p| PlotPoint::new(p.x, p.y)).collect();
             let data_bounds = data_bounds(&plot_points);
+            self.generation = self.generation.wrapping_add(1);
             self.cache = Some(ScatterCache {
                 fingerprint,
                 points,
                 plot_points,
                 data_bounds,
+                regression: None,
             });
+            self.interval_cache = None;
+            self.color_band_cache = None;
+            self.display_cache = None;
         }
+        let cache_generation = self.generation;
         let overlay_slots: Vec<_> = self
             .x_channel
             .iter()
@@ -369,28 +492,142 @@ impl ScatterPanel {
                     .request_repaint_after(std::time::Duration::from_millis(50));
             }
         }
-        let overlay_points: Vec<_> = overlays
-            .iter()
-            .map(|overlay| {
-                let x = &overlay.channels[0];
-                let y = &overlay.channels[1];
-                let points: Vec<_> = scatter_info_points(x, y, x.freq.max(y.freq), overlay.range)
-                    .into_iter()
-                    .filter(|p| overlay.filter.includes(p.time))
-                    .collect();
-                let fit =
-                    i3rs_core::distribution::linear_regression(points.iter().map(|p| (p.x, p.y)));
-                (overlay, points, fit)
+        let main_data_bounds = self.cache.as_ref().unwrap().data_bounds;
+        let overlay_key = ScatterOverlayKey {
+            overlays: overlays
+                .iter()
+                .map(|o| {
+                    let c = o.channels.get(2);
+                    ScatterOverlayEntryKey {
+                        recording: o.recording.clone(),
+                        x_ptr: o.channels[0].data.as_ptr() as usize,
+                        x_len: o.channels[0].data.len(),
+                        y_ptr: o.channels[1].data.as_ptr() as usize,
+                        y_len: o.channels[1].data.len(),
+                        c_ptr: c.map_or(0, |c| c.data.as_ptr() as usize),
+                        c_len: c.map_or(0, |c| c.data.len()),
+                        range_bits: (o.range.0.to_bits(), o.range.1.to_bits()),
+                        filter_key: o.filter.key.clone(),
+                    }
+                })
+                .collect(),
+            color_bands: self.color_bands,
+            show_regression: self.show_regression,
+            show_interval_averages: self.show_interval_averages,
+            interval_width_bits: self.interval_width.to_bits(),
+            interval_origin_bits: self.interval_origin.to_bits(),
+            main_data_bounds: main_data_bounds.map(|((x0, x1), (y0, y1))| {
+                ((x0.to_bits(), x1.to_bits()), (y0.to_bits(), y1.to_bits()))
+            }),
+        };
+        if self
+            .overlay_cache
+            .as_ref()
+            .is_none_or(|c| c.key != overlay_key)
+        {
+            let entries = overlays
+                .iter()
+                .map(|overlay| {
+                    let x = &overlay.channels[0];
+                    let y = &overlay.channels[1];
+                    let freq = x.freq.max(y.freq);
+                    let points: Vec<_> = scatter_info_points(x, y, freq, overlay.range)
+                        .into_iter()
+                        .filter(|p| overlay.filter.includes(p.time))
+                        .collect();
+                    let plot_points: Vec<_> =
+                        points.iter().map(|p| PlotPoint::new(p.x, p.y)).collect();
+                    let fit = self.show_regression.then(|| {
+                        i3rs_core::distribution::linear_regression(
+                            points.iter().map(|p| (p.x, p.y)),
+                        )
+                    });
+                    let fit = fit.flatten();
+                    let averages = if self.show_interval_averages {
+                        i3rs_core::distribution::x_interval_averages(
+                            points.iter().map(|p| (p.x, p.y)),
+                            self.interval_width,
+                            self.interval_origin,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    let bands = overlay.channels.get(2).map(|c| {
+                        let mut bands = vec![Vec::new(); self.color_bands.len()];
+                        for p in &points {
+                            let value = i3rs_core::channels::sample_with_policy(
+                                &c.data,
+                                c.freq,
+                                p.time,
+                                c.interpolation,
+                            )
+                            .map(|v| c.transform_value(v))
+                            .unwrap_or(f64::NAN);
+                            bands[self.color_bands.index(value)].push(PlotPoint::new(p.x, p.y));
+                        }
+                        bands
+                    });
+                    CachedScatterOverlay {
+                        label: overlay.label.clone(),
+                        color: overlay.color,
+                        range: overlay.range,
+                        recording: overlay.recording.clone(),
+                        freq,
+                        trusted_ranges: overlay.filter.trusted_ranges.clone(),
+                        points,
+                        plot_points,
+                        fit,
+                        averages,
+                        bands,
+                        density_plain: None,
+                        density_bands: None,
+                    }
+                })
+                .collect();
+            self.overlay_cache = Some(CachedScatterOverlays {
+                key: overlay_key,
+                entries,
+            });
+        }
+        if self.density
+            && let Some(overlay_cache) = &mut self.overlay_cache
+        {
+            for entry in &mut overlay_cache.entries {
+                if let Some(bands) = &entry.bands {
+                    if entry.density_bands.is_none() {
+                        entry.density_bands = Some(
+                            bands
+                                .iter()
+                                .map(|b| {
+                                    let pairs: Vec<[f64; 2]> =
+                                        b.iter().map(|p| [p.x, p.y]).collect();
+                                    group_density_cells(&pairs, main_data_bounds)
+                                })
+                                .collect(),
+                        );
+                    }
+                } else if entry.density_plain.is_none() {
+                    let pairs: Vec<[f64; 2]> =
+                        entry.plot_points.iter().map(|p| [p.x, p.y]).collect();
+                    entry.density_plain = Some(group_density_cells(&pairs, main_data_bounds));
+                }
+            }
+        }
+        let cache = self.cache.as_mut().unwrap();
+        let regression = if self.show_regression {
+            *cache.regression.get_or_insert_with(|| {
+                i3rs_core::distribution::linear_regression(cache.points.iter().map(|p| (p.x, p.y)))
             })
-            .collect();
+        } else {
+            None
+        };
         let cache = self.cache.as_ref().unwrap();
         let points = &cache.points;
+        let overlay_entries = &self.overlay_cache.as_ref().unwrap().entries;
         ui.label(format!(
             "{} samples · range follows lap / zoom",
             points.len()
         ));
-        let regression =
-            i3rs_core::distribution::linear_regression(points.iter().map(|p| (p.x, p.y)));
         if self.show_regression {
             if let Some(r) = &regression {
                 ui.label(format!(
@@ -404,8 +641,6 @@ impl ScatterPanel {
             } else {
                 ui.weak("Regression requires two finite samples with different X values");
             }
-        }
-        if self.show_regression {
             let mut rows = Vec::new();
             if let Some(r) = &regression {
                 rows.extend(regression_rows(
@@ -416,12 +651,12 @@ impl ScatterPanel {
                     &y_unit,
                 ));
             }
-            for (overlay, points, fit) in &overlay_points {
+            for overlay in overlay_entries {
                 ui.colored_label(
                     overlay.color,
-                    format!("{} · {} samples", overlay.label, points.len()),
+                    format!("{} · {} samples", overlay.label, overlay.points.len()),
                 );
-                if let Some(r) = fit {
+                if let Some(r) = &overlay.fit {
                     ui.label(format!(
                         "y = {:.6} x {:+.6} · R² {} · n={}",
                         r.slope,
@@ -448,7 +683,7 @@ impl ScatterPanel {
                     Some((x,y))=>{
                         let mut definitions=Vec::new();
                         if regression.is_some(){definitions.push((shared.recording_key().to_owned(),shared.analysis_range(),target_freq,filter.trusted_ranges.clone()));}
-                        for (o,_,fit) in &overlay_points {if fit.is_some(){definitions.push((o.recording.clone(),o.range,o.channels[0].freq.max(o.channels[1].freq),o.filter.trusted_ranges.clone()));}}
+                        for o in overlay_entries {if o.fit.is_some(){definitions.push((o.recording.clone(),o.range,o.freq,o.trusted_ranges.clone()));}}
                         for (recording,range,hz,trusted) in definitions {
                             let Some(gate)=regression_gate_expression(&self.filter.gate,trusted.as_deref())else{shared.message("Cannot quote gate reference containing both quote characters");continue;};
                             for (suffix,function,unit) in [("Slope","regression_slope",format!("{y_unit}/({x_unit})")),("Intercept","regression_intercept",y_unit.clone()),("R squared","regression_r_squared",String::new())] {
@@ -465,24 +700,25 @@ impl ScatterPanel {
                 }
             }
         }
-        let averages = i3rs_core::distribution::x_interval_averages(
-            points.iter().map(|p| (p.x, p.y)),
-            self.interval_width,
-            self.interval_origin,
-        );
-        let overlay_averages: Vec<_> = overlay_points
-            .iter()
-            .map(|(o, p, _)| {
-                (
-                    *o,
-                    i3rs_core::distribution::x_interval_averages(
-                        p.iter().map(|p| (p.x, p.y)),
-                        self.interval_width,
-                        self.interval_origin,
-                    ),
-                )
-            })
-            .collect();
+        let averages: &[i3rs_core::distribution::XIntervalAverage] = if self.show_interval_averages
+        {
+            let key = IntervalCacheKey {
+                generation: cache_generation,
+                width_bits: self.interval_width.to_bits(),
+                origin_bits: self.interval_origin.to_bits(),
+            };
+            if self.interval_cache.as_ref().is_none_or(|c| c.key != key) {
+                let rows = i3rs_core::distribution::x_interval_averages(
+                    points.iter().map(|p| (p.x, p.y)),
+                    self.interval_width,
+                    self.interval_origin,
+                );
+                self.interval_cache = Some(CachedIntervalAverages { key, rows });
+            }
+            &self.interval_cache.as_ref().unwrap().rows
+        } else {
+            &[]
+        };
         if self.show_interval_averages {
             ui.label(format!(
                 "{} populated X intervals · {} native samples",
@@ -494,36 +730,67 @@ impl ScatterPanel {
                 &x_unit,
                 &y_unit,
                 shared.analysis_range(),
-                &averages,
+                averages,
                 true,
             );
-            for (o, rows) in &overlay_averages {
+            for o in overlay_entries {
                 csv.push_str(&i3rs_core::distribution::x_interval_csv(
-                    &o.label, &x_unit, &y_unit, o.range, rows, false,
+                    &o.label,
+                    &x_unit,
+                    &y_unit,
+                    o.range,
+                    &o.averages,
+                    false,
                 ));
             }
             super::calculations::export_buttons(ui, &csv);
         }
-        let colored: Option<Vec<Vec<[f64; 2]>>> = self.color_channel.as_ref().map(|c| {
-            let meta = resolve_plotted_channel_display_meta(c, shared);
-            let mut bands = vec![Vec::new(); self.color_bands.len()];
-            let info = build_plotted_channel_info(c, shared);
-            for p in points {
-                let v = i3rs_core::channels::sample_with_policy(
-                    &c.data,
-                    meta.2,
-                    p.time,
-                    info.interpolation,
-                )
-                .map(|v| transform_channel_value(c, v))
-                .unwrap_or(f64::NAN);
-                bands[self.color_bands.index(v)].push([p.x, p.y]);
+        let (colored, color_bands_generation) = if let Some(c) = &self.color_channel {
+            let color_freq = resolve_plotted_channel_display_meta(c, shared).2;
+            let color_interp = resolve_plotted_channel_interpolation(c, shared);
+            let key = ColorBandCacheKey {
+                generation: cache_generation,
+                color_data_ptr: c.data.as_ptr() as usize,
+                color_data_len: c.data.len(),
+                color_freq_bits: color_freq.to_bits(),
+                color_interp,
+                color_transform: display_transform_fingerprint(c),
+                color_bands: self.color_bands,
+            };
+            if self
+                .color_band_cache
+                .as_ref()
+                .is_none_or(|cached| cached.key != key)
+            {
+                let mut bands = vec![Vec::new(); self.color_bands.len()];
+                for p in points {
+                    let v = i3rs_core::channels::sample_with_policy(
+                        &c.data,
+                        color_freq,
+                        p.time,
+                        color_interp,
+                    )
+                    .map(|v| transform_channel_value(c, v))
+                    .unwrap_or(f64::NAN);
+                    bands[self.color_bands.index(v)].push(PlotPoint::new(p.x, p.y));
+                }
+                self.color_band_generation = self.color_band_generation.wrapping_add(1);
+                self.color_band_cache = Some(CachedScatterColorBands {
+                    key,
+                    generation: self.color_band_generation,
+                    bands,
+                });
             }
-            bands
-        });
+            let cached = self.color_band_cache.as_ref().unwrap();
+            (Some(cached.bands.as_slice()), cached.generation)
+        } else {
+            self.color_band_cache = None;
+            (None, 0)
+        };
         let plot_points = &cache.plot_points;
+        let data_bounds_opt = cache.data_bounds;
 
-        let allowed_bounds = padded_bounds(cache.data_bounds, self.bounds_padding_frac).map(
+        let allowed_bounds = padded_bounds(data_bounds_opt, self.bounds_padding_frac).map(
             |((x_min, x_max), (y_min, y_max))| {
                 PlotBounds::from_min_max([x_min, y_min], [x_max, y_max])
             },
@@ -544,14 +811,100 @@ impl ScatterPanel {
         let mut clicked_cursor_time = None;
 
         let series_name = format!("{} vs {}", y_name, x_name);
+        let display_cache = &mut self.display_cache;
 
         let plot_response = plot.show(ui, |plot_ui| {
-            for (overlay, samples, fit) in &overlay_points {
+            let plot_bounds = plot_ui.plot_bounds();
+            let frame = plot_ui.transform().frame();
+            let ppp = plot_ui.response().ctx.pixels_per_point();
+            let grid_w = ((frame.width() * ppp).ceil() as usize).clamp(1, SCATTER_MAX_GRID_DIM);
+            let grid_h = ((frame.height() * ppp).ceil() as usize).clamp(1, SCATTER_MAX_GRID_DIM);
+            let bounds_bits = [
+                plot_bounds.min()[0].to_bits(),
+                plot_bounds.min()[1].to_bits(),
+                plot_bounds.max()[0].to_bits(),
+                plot_bounds.max()[1].to_bits(),
+            ];
+            let display_key = ScatterDisplayKey {
+                cache_generation,
+                color_bands_generation,
+                density: self.density,
+                bounds_bits,
+                grid_w,
+                grid_h,
+            };
+            let need_display_rebuild = display_cache.as_ref().is_none_or(|c| c.key != display_key);
+            if need_display_rebuild {
+                let (plain_points, band_points, density_plain, density_bands) = if self.density {
+                    if let Some(bands) = colored {
+                        let grouped = bands
+                            .iter()
+                            .map(|b| {
+                                let pairs: Vec<[f64; 2]> = b.iter().map(|p| [p.x, p.y]).collect();
+                                group_density_cells(&pairs, data_bounds_opt)
+                            })
+                            .collect();
+                        (Vec::new(), Vec::new(), Vec::new(), grouped)
+                    } else {
+                        let pairs: Vec<[f64; 2]> = plot_points.iter().map(|p| [p.x, p.y]).collect();
+                        (
+                            Vec::new(),
+                            Vec::new(),
+                            group_density_cells(&pairs, data_bounds_opt),
+                            Vec::new(),
+                        )
+                    }
+                } else if let Some(bands) = colored {
+                    let dedup_bands = bands
+                        .iter()
+                        .map(|b| {
+                            if b.len() > SCATTER_DEDUP_THRESHOLD {
+                                deduplicate_scatter_points(
+                                    b,
+                                    plot_bounds,
+                                    grid_w,
+                                    grid_h,
+                                    data_bounds_opt,
+                                )
+                            } else {
+                                Vec::new()
+                            }
+                        })
+                        .collect();
+                    (Vec::new(), dedup_bands, Vec::new(), Vec::new())
+                } else if plot_points.len() > SCATTER_DEDUP_THRESHOLD {
+                    let dedup = deduplicate_scatter_points(
+                        plot_points,
+                        plot_bounds,
+                        grid_w,
+                        grid_h,
+                        data_bounds_opt,
+                    );
+                    (dedup, Vec::new(), Vec::new(), Vec::new())
+                } else {
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                };
+                *display_cache = Some(CachedScatterDisplay {
+                    key: display_key,
+                    plain_points,
+                    band_points,
+                    density_plain,
+                    density_bands,
+                });
+            }
+            let display = display_cache.as_ref().unwrap();
+
+            for overlay in overlay_entries {
                 if self.show_regression
-                    && let Some(r) = fit
+                    && let Some(r) = &overlay.fit
                 {
-                    let low = samples.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
-                    let high = samples
+                    let low = overlay
+                        .points
+                        .iter()
+                        .map(|p| p.x)
+                        .fold(f64::INFINITY, f64::min);
+                    let high = overlay
+                        .points
                         .iter()
                         .map(|p| p.x)
                         .fold(f64::NEG_INFINITY, f64::max);
@@ -568,124 +921,152 @@ impl ScatterPanel {
                         );
                     }
                 }
-                if let Some(c) = overlay.channels.get(2) {
-                    let mut bands = vec![Vec::new(); self.color_bands.len()];
-                    for p in samples {
-                        let value = i3rs_core::channels::sample_with_policy(
-                            &c.data,
-                            c.freq,
-                            p.time,
-                            c.interpolation,
-                        )
-                        .map(|v| c.transform_value(v))
-                        .unwrap_or(f64::NAN);
-                        bands[self.color_bands.index(value)].push([p.x, p.y]);
-                    }
-                    for (band, values) in bands.into_iter().enumerate() {
+                if let Some(bands) = &overlay.bands {
+                    for (band, values) in bands.iter().enumerate() {
                         if !self.band_presentation.visible(band) {
                             continue;
                         }
                         if self.density {
-                            draw_density(
-                                plot_ui,
-                                &values,
-                                cache.data_bounds,
-                                self.band_presentation.color(self.color_bands, band),
-                                point_size,
-                                &format!("{} · {}", overlay.label, self.color_bands.label(band)),
-                            );
+                            if let Some(groups) = &overlay.density_bands {
+                                draw_density_groups(
+                                    plot_ui,
+                                    &groups[band],
+                                    self.band_presentation.color(self.color_bands, band),
+                                    point_size,
+                                    &format!(
+                                        "{} · {}",
+                                        overlay.label,
+                                        self.color_bands.label(band)
+                                    ),
+                                );
+                            }
                             continue;
                         }
-                        plot_ui.points(
-                            Points::new(
-                                format!(
-                                    "{} · {} · {} samples",
-                                    overlay.label,
-                                    self.color_bands.label(band),
-                                    values.len()
-                                ),
-                                values,
-                            )
-                            .radius(point_size)
-                            .filled(false)
-                            .color(self.band_presentation.color(self.color_bands, band)),
+                        let name = format!(
+                            "{} · {} · {} samples",
+                            overlay.label,
+                            self.color_bands.label(band),
+                            values.len()
                         );
+                        if values.len() > SCATTER_DEDUP_THRESHOLD {
+                            let dedup = deduplicate_scatter_points(
+                                values,
+                                plot_bounds,
+                                grid_w,
+                                grid_h,
+                                None,
+                            );
+                            plot_ui.points(
+                                Points::new(name, PlotPoints::Owned(dedup))
+                                    .radius(point_size)
+                                    .filled(false)
+                                    .color(self.band_presentation.color(self.color_bands, band)),
+                            );
+                        } else {
+                            plot_ui.points(
+                                Points::new(name, PlotPoints::Borrowed(values.as_slice()))
+                                    .radius(point_size)
+                                    .filled(false)
+                                    .color(self.band_presentation.color(self.color_bands, band)),
+                            );
+                        }
                     }
                 } else if self.density {
-                    draw_density(
-                        plot_ui,
-                        &samples.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>(),
-                        cache.data_bounds,
-                        overlay.color,
-                        point_size,
-                        &overlay.label,
-                    );
+                    if let Some(groups) = &overlay.density_plain {
+                        draw_density_groups(
+                            plot_ui,
+                            groups,
+                            overlay.color,
+                            point_size,
+                            &overlay.label,
+                        );
+                    }
                 } else {
-                    plot_ui.points(
-                        Points::new(
-                            format!("{} · {} samples", overlay.label, samples.len()),
-                            PlotPoints::new(samples.iter().map(|p| [p.x, p.y]).collect()),
-                        )
-                        .radius(point_size)
-                        .color(overlay.color),
-                    );
+                    let name = format!("{} · {} samples", overlay.label, overlay.points.len());
+                    if overlay.plot_points.len() > SCATTER_DEDUP_THRESHOLD {
+                        let dedup = deduplicate_scatter_points(
+                            &overlay.plot_points,
+                            plot_bounds,
+                            grid_w,
+                            grid_h,
+                            None,
+                        );
+                        plot_ui.points(
+                            Points::new(name, PlotPoints::Owned(dedup))
+                                .radius(point_size)
+                                .color(overlay.color),
+                        );
+                    } else {
+                        plot_ui.points(
+                            Points::new(name, PlotPoints::Borrowed(overlay.plot_points.as_slice()))
+                                .radius(point_size)
+                                .color(overlay.color),
+                        );
+                    }
                 }
             }
             if self.show_interval_averages {
                 draw_interval_averages(
                     plot_ui,
                     "X interval averages",
-                    &averages,
+                    averages,
                     egui::Color32::LIGHT_RED,
                 );
-                for (o, rows) in &overlay_averages {
+                for o in overlay_entries {
                     draw_interval_averages(
                         plot_ui,
                         &format!("{} · averages", o.label),
-                        rows,
+                        &o.averages,
                         o.color,
                     );
                 }
             }
-            if let Some(bands) = &colored {
+            if let Some(bands) = colored {
                 for (i, values) in bands.iter().enumerate() {
                     if !self.band_presentation.visible(i) {
                         continue;
                     }
                     if self.density {
-                        draw_density(
+                        draw_density_groups(
                             plot_ui,
-                            values,
-                            cache.data_bounds,
+                            &display.density_bands[i],
                             self.band_presentation.color(self.color_bands, i),
                             point_size,
                             &self.color_bands.label(i),
                         );
                         continue;
                     }
+                    let slice = if values.len() > SCATTER_DEDUP_THRESHOLD {
+                        display.band_points[i].as_slice()
+                    } else {
+                        values.as_slice()
+                    };
                     plot_ui.points(
                         Points::new(
                             format!("{} · n={}", self.color_bands.label(i), values.len()),
-                            PlotPoints::new(values.clone()),
+                            PlotPoints::Borrowed(slice),
                         )
                         .radius(point_size)
                         .color(self.band_presentation.color(self.color_bands, i)),
                     );
                 }
             } else if self.density {
-                draw_density(
+                draw_density_groups(
                     plot_ui,
-                    &points.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>(),
-                    cache.data_bounds,
+                    &display.density_plain,
                     color,
                     point_size,
                     &series_name,
                 );
             } else {
+                let slice = if plot_points.len() > SCATTER_DEDUP_THRESHOLD {
+                    display.plain_points.as_slice()
+                } else {
+                    plot_points.as_slice()
+                };
                 plot_ui.points(
-                    Points::new(&series_name, PlotPoints::Borrowed(plot_points.as_slice()))
+                    Points::new(&series_name, PlotPoints::Borrowed(slice))
                         .shape(MarkerShape::Circle)
-                        .filled(false)
                         .radius(point_size)
                         .color(color),
                 );
@@ -762,14 +1143,14 @@ impl ScatterPanel {
 
             if clear_x {
                 self.x_channel = None;
-                self.cache = None;
+                self.clear_caches();
                 ui.close();
             } else if sync_x_color {
                 self.sync_series_color_from_x();
             }
             if clear_y {
                 self.y_channel = None;
-                self.cache = None;
+                self.clear_caches();
                 ui.close();
             } else if sync_y_color {
                 self.sync_series_color_from_y();
@@ -1057,27 +1438,122 @@ fn density_cells(
         .map(|(x, y, n)| ([x / *n as f64, y / *n as f64], *n))
         .collect()
 }
-fn draw_density(
-    plot: &mut egui_plot::PlotUi,
+/// Display-only pixel-grid deduplication for dense scatter plots.
+/// Always preserves the 4 global extreme points so auto-bounds stay exact.
+fn deduplicate_scatter_points(
+    points: &[PlotPoint],
+    bounds: PlotBounds,
+    grid_w: usize,
+    grid_h: usize,
+    global_bounds: Option<((f64, f64), (f64, f64))>,
+) -> Vec<PlotPoint> {
+    if points.len() <= SCATTER_DEDUP_THRESHOLD || grid_w == 0 || grid_h == 0 {
+        return points.to_vec();
+    }
+    let grid_w = grid_w.clamp(1, SCATTER_MAX_GRID_DIM);
+    let grid_h = grid_h.clamp(1, SCATTER_MAX_GRID_DIM);
+    let raw_x_min = bounds.min()[0];
+    let raw_x_max = bounds.max()[0];
+    let raw_y_min = bounds.min()[1];
+    let raw_y_max = bounds.max()[1];
+    let x_span = raw_x_max - raw_x_min;
+    let y_span = raw_y_max - raw_y_min;
+    if !x_span.is_finite() || !y_span.is_finite() || x_span <= 0.0 || y_span <= 0.0 {
+        return points.to_vec();
+    }
+
+    let x_margin = x_span * 0.02;
+    let y_margin = y_span * 0.02;
+    let x_min = raw_x_min - x_margin;
+    let x_max = raw_x_max + x_margin;
+    let y_min = raw_y_min - y_margin;
+    let y_max = raw_y_max + y_margin;
+    let inv_x = grid_w as f64 / (x_max - x_min);
+    let inv_y = grid_h as f64 / (y_max - y_min);
+
+    let total_bits = grid_w.saturating_mul(grid_h);
+    let mut seen = vec![0u64; total_bits.div_ceil(64)];
+    let mut out = Vec::with_capacity(points.len().min(total_bits.min(16_384)));
+
+    let mut min_x_pt = points[0];
+    let mut max_x_pt = points[0];
+    let mut min_y_pt = points[0];
+    let mut max_y_pt = points[0];
+
+    for &pt in points {
+        if !pt.x.is_finite() || !pt.y.is_finite() {
+            continue;
+        }
+        if pt.x < min_x_pt.x {
+            min_x_pt = pt;
+        }
+        if pt.x > max_x_pt.x {
+            max_x_pt = pt;
+        }
+        if pt.y < min_y_pt.y {
+            min_y_pt = pt;
+        }
+        if pt.y > max_y_pt.y {
+            max_y_pt = pt;
+        }
+        if pt.x < x_min || pt.x > x_max || pt.y < y_min || pt.y > y_max {
+            continue;
+        }
+        let px = ((pt.x - x_min) * inv_x).clamp(0.0, (grid_w - 1) as f64) as usize;
+        let py = ((pt.y - y_min) * inv_y).clamp(0.0, (grid_h - 1) as f64) as usize;
+        let bit = py * grid_w + px;
+        let word = &mut seen[bit / 64];
+        let mask = 1u64 << (bit % 64);
+        if (*word & mask) == 0 {
+            *word |= mask;
+            out.push(pt);
+        }
+    }
+
+    // Ensure the 4 global extrema remain present even if outside the current view
+    // so egui_plot auto-bounds / double-click-to-reset stays exact.
+    let _ = global_bounds;
+    for extreme in [min_x_pt, max_x_pt, min_y_pt, max_y_pt] {
+        if !out.contains(&extreme) {
+            out.push(extreme);
+        }
+    }
+    out
+}
+
+fn group_density_cells(
     points: &[[f64; 2]],
     bounds: Option<((f64, f64), (f64, f64))>,
+) -> Vec<(usize, Vec<PlotPoint>)> {
+    let cells = density_cells(points, bounds);
+    // Bucket equal occupancies to keep rendering bounded without losing weights.
+    let mut groups = std::collections::BTreeMap::<usize, Vec<PlotPoint>>::new();
+    for (point, n) in cells {
+        groups
+            .entry(n)
+            .or_default()
+            .push(PlotPoint::new(point[0], point[1]));
+    }
+    groups.into_iter().collect()
+}
+
+fn draw_density_groups<'a>(
+    plot: &mut egui_plot::PlotUi<'a>,
+    groups: &'a [(usize, Vec<PlotPoint>)],
     color: egui::Color32,
     size: f32,
     name: &str,
 ) {
-    let cells = density_cells(points, bounds);
-    let maximum = cells.iter().map(|(_, n)| *n).max().unwrap_or(1) as f32;
-    // Bucket equal occupancies to keep rendering bounded without losing weights.
-    let mut groups = std::collections::BTreeMap::<usize, Vec<[f64; 2]>>::new();
-    for (point, n) in cells {
-        groups.entry(n).or_default().push(point);
-    }
+    let maximum = groups.iter().map(|(n, _)| *n).max().unwrap_or(1) as f32;
     for (n, points) in groups {
-        let weight = (1. + n as f32).ln() / (1. + maximum).ln();
+        let weight = (1. + *n as f32).ln() / (1. + maximum).ln();
         plot.points(
-            Points::new(format!("{name} · {n} samples/cell"), points)
-                .radius(size * (1. + weight * 3.))
-                .color(color.gamma_multiply(0.2 + 0.8 * weight)),
+            Points::new(
+                format!("{name} · {n} samples/cell"),
+                PlotPoints::Borrowed(points.as_slice()),
+            )
+            .radius(size * (1. + weight * 3.))
+            .color(color.gamma_multiply(0.2 + 0.8 * weight)),
         );
     }
 }
@@ -1125,6 +1601,28 @@ mod presentation_tests {
         let cells = density_cells(&points, Some(((0., 1.), (0., 1.))));
         assert_eq!(cells.len(), 2);
         assert_eq!(cells.iter().map(|(_, n)| *n).sum::<usize>(), 5);
+    }
+
+    #[test]
+    fn deduplicate_scatter_points_reduces_dense_clusters_and_keeps_extrema() {
+        let points: Vec<PlotPoint> = (0..192_000)
+            .map(|i| {
+                let x = ((i * 17) % 100) as f64 / 100.0;
+                let y = ((i * 31) % 100) as f64 / 100.0;
+                PlotPoint::new(x, y)
+            })
+            .collect();
+        let bounds = PlotBounds::from_min_max([0.0, 0.0], [1.0, 1.0]);
+        let dedup = deduplicate_scatter_points(&points, bounds, 800, 600, data_bounds(&points));
+        assert!(dedup.len() < 12_000, "got {} points", dedup.len());
+        assert_eq!(data_bounds(&dedup), data_bounds(&points));
+
+        // Sparse sets pass through verbatim.
+        let sparse: Vec<PlotPoint> = (0..100).map(|i| PlotPoint::new(i as f64, 0.0)).collect();
+        assert_eq!(
+            deduplicate_scatter_points(&sparse, bounds, 800, 600, None),
+            sparse
+        );
     }
 }
 
