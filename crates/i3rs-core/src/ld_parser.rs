@@ -51,17 +51,14 @@ impl FastFingerprint128 {
 
     fn feed(&mut self, bytes: &[u8]) {
         self.feed_u64(bytes.len() as u64);
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in &mut chunks {
-            let word = u64::from_le_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ]);
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            let word = u64::from_le_bytes(chunk);
             self.h0 = (self.h0 ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
             self.h0 = self.h0.rotate_left(31) ^ self.h1;
             self.h1 = (self.h1 ^ word.rotate_left(17)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
             self.h1 = self.h1.rotate_left(23) ^ self.h0;
         }
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             let mut tail = [0u8; 8];
             tail[..rem.len()].copy_from_slice(rem);

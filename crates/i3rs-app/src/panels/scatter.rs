@@ -70,12 +70,9 @@ struct CachedScatterColorBands {
 #[derive(PartialEq)]
 struct ScatterOverlayEntryKey {
     recording: String,
-    x_ptr: usize,
-    x_len: usize,
-    y_ptr: usize,
-    y_len: usize,
-    c_ptr: usize,
-    c_len: usize,
+    label: String,
+    color: egui::Color32,
+    channels: Vec<super::utils::OverlayChannelKey>,
     range_bits: (u64, u64),
     filter_key: String,
 }
@@ -496,19 +493,17 @@ impl ScatterPanel {
         let overlay_key = ScatterOverlayKey {
             overlays: overlays
                 .iter()
-                .map(|o| {
-                    let c = o.channels.get(2);
-                    ScatterOverlayEntryKey {
-                        recording: o.recording.clone(),
-                        x_ptr: o.channels[0].data.as_ptr() as usize,
-                        x_len: o.channels[0].data.len(),
-                        y_ptr: o.channels[1].data.as_ptr() as usize,
-                        y_len: o.channels[1].data.len(),
-                        c_ptr: c.map_or(0, |c| c.data.as_ptr() as usize),
-                        c_len: c.map_or(0, |c| c.data.len()),
-                        range_bits: (o.range.0.to_bits(), o.range.1.to_bits()),
-                        filter_key: o.filter.key.clone(),
-                    }
+                .map(|o| ScatterOverlayEntryKey {
+                    recording: o.recording.clone(),
+                    label: o.label.clone(),
+                    color: o.color,
+                    channels: o
+                        .channels
+                        .iter()
+                        .map(super::utils::OverlayChannelKey::from_info)
+                        .collect(),
+                    range_bits: (o.range.0.to_bits(), o.range.1.to_bits()),
+                    filter_key: o.filter.key.clone(),
                 })
                 .collect(),
             color_bands: self.color_bands,
@@ -1673,6 +1668,120 @@ mod export_tests {
         assert_eq!(rows.len(), 3);
         assert!(csv.contains("10.000000000,13.000000000,3,3.000000000000,\"kPa/(m/s)\""));
         assert!(csv.contains("\"R squared\",10.000000000,13.000000000,3,1.000000000000"));
+    }
+
+    #[test]
+    fn overlay_cache_invalidates_on_transform_color_and_filter_changes() {
+        use crate::panels::graph::{LapOverlay, OverlaySource};
+        use crate::state::ChannelId;
+
+        let ld = std::sync::Arc::new(
+            i3rs_core::LdFile::open(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../test_data/VIR_LAP.ld"
+            ))
+            .unwrap(),
+        );
+        let mut shared = SharedState::new();
+        shared.ld_file = Some(ld.clone());
+        shared.data_duration = Some(ld.duration_secs());
+        for idx in [1, 4, 5] {
+            let data = ld.read_channel_data(&ld.channels[idx]).unwrap();
+            let stats = crate::state::ChannelStats {
+                min: data.iter().copied().fold(f64::INFINITY, f64::min),
+                max: data.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                avg: if data.is_empty() {
+                    0.0
+                } else {
+                    data.iter().sum::<f64>() / data.len() as f64
+                },
+            };
+            shared.store_decoded_physical_channel(idx, data, stats);
+        }
+        let laps = i3rs_core::detect_laps(&ld);
+        shared.activate_recording_analysis(&laps);
+        shared.select_lap(Some(0));
+        shared.comparisons.main_lap = Some(0);
+        shared.comparisons.overlays.push(LapOverlay {
+            alignment_valid: true,
+            gps_align: false,
+            visible: true,
+            color: Some(egui::Color32::RED),
+            source: OverlaySource::MainSession,
+            lap_idx: 0,
+            manual_offset: 0.0,
+            stretch_to_reference: false,
+        });
+
+        let mut panel = ScatterPanel::new(1, "Overlay cache test");
+        panel.bounds_padding_frac = 0.10;
+        panel.x_channel = create_plotted_channel(ChannelId::Physical(1), &shared, 0);
+        panel.y_channel = create_plotted_channel(ChannelId::Physical(4), &shared, 1);
+        panel.color_channel = create_plotted_channel(ChannelId::Physical(5), &shared, 2);
+        panel.color_bands = super::super::distribution::ColorBands {
+            min: 0.0,
+            max: 10.0,
+            count: 5,
+            ..Default::default()
+        };
+
+        let ctx = egui::Context::default();
+        let render = |panel: &mut ScatterPanel, shared: &mut SharedState| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| panel.ui(ui, shared));
+            });
+            out.textures_delta.clear();
+        };
+
+        render(&mut panel, &mut shared);
+        let entry0 = &panel.overlay_cache.as_ref().unwrap().entries[0];
+        assert_eq!(entry0.color, egui::Color32::RED);
+        let bands_before: Vec<usize> = entry0
+            .bands
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(Vec::len)
+            .collect();
+
+        // Changing overlay color invalidates cache.
+        shared.comparisons.overlays[0].color = Some(egui::Color32::GREEN);
+        render(&mut panel, &mut shared);
+        assert_eq!(
+            panel.overlay_cache.as_ref().unwrap().entries[0].color,
+            egui::Color32::GREEN
+        );
+
+        // Changing color channel display transform invalidates cache and reclassifies bands.
+        let cc = panel.color_channel.as_mut().unwrap();
+        cc.display_scale = 0.0;
+        cc.display_offset = 9.0;
+        cc.display_unit = Some("shifted".into());
+        render(&mut panel, &mut shared);
+        let bands_after: Vec<usize> = panel.overlay_cache.as_ref().unwrap().entries[0]
+            .bands
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(Vec::len)
+            .collect();
+        assert_ne!(bands_before, bands_after);
+
+        // Changing filter (trusted_only) invalidates cache via populated filter.key.
+        let key_before = panel.overlay_cache.as_ref().unwrap().key.overlays[0]
+            .filter_key
+            .clone();
+        panel.filter.trusted_only = true;
+        render(&mut panel, &mut shared);
+        let key_after = panel.overlay_cache.as_ref().unwrap().key.overlays[0]
+            .filter_key
+            .clone();
+        assert_ne!(key_before, key_after);
+        assert!(
+            panel.overlay_cache.as_ref().unwrap().entries[0]
+                .points
+                .is_empty()
+        );
     }
 }
 

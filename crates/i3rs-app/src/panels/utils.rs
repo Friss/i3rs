@@ -54,6 +54,35 @@ pub struct DisplayTransformFingerprint {
     pub unit: Option<String>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct OverlayChannelKey {
+    pub data_ptr: usize,
+    pub data_len: usize,
+    pub freq_bits: u64,
+    pub interpolation: i3rs_core::Interpolation,
+    pub scale_bits: u64,
+    pub offset_bits: u64,
+    pub name: String,
+    pub unit: String,
+    pub dec_places: i16,
+}
+
+impl OverlayChannelKey {
+    pub fn from_info(info: &PlottedChannelInfo) -> Self {
+        Self {
+            data_ptr: info.data.as_ptr() as usize,
+            data_len: info.data.len(),
+            freq_bits: info.freq.to_bits(),
+            interpolation: info.interpolation,
+            scale_bits: info.display_scale.to_bits(),
+            offset_bits: info.display_offset.to_bits(),
+            name: info.name.clone(),
+            unit: info.unit.clone(),
+            dec_places: info.dec_places,
+        }
+    }
+}
+
 /// Resolve channel metadata (name, unit, freq, dec_places, enum_labels) from a ChannelId.
 pub fn resolve_channel_display_meta(id: ChannelId, shared: &SharedState) -> ChannelDisplayMeta {
     match id {

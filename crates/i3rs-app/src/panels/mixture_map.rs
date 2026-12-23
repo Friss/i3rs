@@ -70,12 +70,9 @@ struct CachedMixtureTrends {
 #[derive(PartialEq)]
 struct MixtureOverlayEntryKey {
     recording: String,
-    x_ptr: usize,
-    x_len: usize,
-    y_ptr: usize,
-    y_len: usize,
-    v_ptr: usize,
-    v_len: usize,
+    label: String,
+    color: egui::Color32,
+    channels: Vec<super::utils::OverlayChannelKey>,
     range_bits: (u64, u64),
     filter_key: String,
 }
@@ -486,12 +483,13 @@ impl MixtureMapPanel {
                 .iter()
                 .map(|o| MixtureOverlayEntryKey {
                     recording: o.recording.clone(),
-                    x_ptr: o.channels[0].data.as_ptr() as usize,
-                    x_len: o.channels[0].data.len(),
-                    y_ptr: o.channels[1].data.as_ptr() as usize,
-                    y_len: o.channels[1].data.len(),
-                    v_ptr: o.channels[2].data.as_ptr() as usize,
-                    v_len: o.channels[2].data.len(),
+                    label: o.label.clone(),
+                    color: o.color,
+                    channels: o
+                        .channels
+                        .iter()
+                        .map(super::utils::OverlayChannelKey::from_info)
+                        .collect(),
                     range_bits: (o.range.0.to_bits(), o.range.1.to_bits()),
                     filter_key: o.filter.key.clone(),
                 })
@@ -1740,5 +1738,85 @@ mod band_trend_tests {
             build_dedup_mixture_points(&dense, (0.0, 50.0), (0.0, 50.0), bands, 500, 400, false);
         assert_eq!(counts.iter().sum::<usize>(), 200_000);
         assert!(pts.len() <= 50 * 50 * bands.len());
+    }
+
+    #[test]
+    fn overlay_cache_invalidates_on_value_transform_and_color_changes() {
+        use crate::panels::graph::{LapOverlay, OverlaySource};
+        use crate::state::ChannelId;
+
+        let ld = std::sync::Arc::new(
+            i3rs_core::LdFile::open(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../test_data/VIR_LAP.ld"
+            ))
+            .unwrap(),
+        );
+        let mut shared = SharedState::new();
+        shared.ld_file = Some(ld.clone());
+        shared.data_duration = Some(ld.duration_secs());
+        for idx in 0..3 {
+            let data = ld.read_channel_data(&ld.channels[idx]).unwrap();
+            let stats = crate::state::ChannelStats {
+                min: data.iter().copied().fold(f64::INFINITY, f64::min),
+                max: data.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                avg: if data.is_empty() {
+                    0.0
+                } else {
+                    data.iter().sum::<f64>() / data.len() as f64
+                },
+            };
+            shared.store_decoded_physical_channel(idx, data, stats);
+        }
+        let laps = i3rs_core::detect_laps(&ld);
+        shared.activate_recording_analysis(&laps);
+        shared.select_lap(Some(0));
+        shared.comparisons.main_lap = Some(0);
+        shared.comparisons.overlays.push(LapOverlay {
+            alignment_valid: true,
+            gps_align: false,
+            visible: true,
+            color: Some(egui::Color32::RED),
+            source: OverlaySource::MainSession,
+            lap_idx: 0,
+            manual_offset: 0.0,
+            stretch_to_reference: false,
+        });
+
+        let mut panel = MixtureMapPanel::new(1, "Overlay cache test");
+        panel.x_channel = create_plotted_channel(ChannelId::Physical(0), &shared, 0);
+        panel.y_channel = create_plotted_channel(ChannelId::Physical(1), &shared, 1);
+        panel.value_channel = create_plotted_channel(ChannelId::Physical(2), &shared, 2);
+
+        let ctx = egui::Context::default();
+        let render = |panel: &mut MixtureMapPanel, shared: &mut SharedState| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| panel.ui(ui, shared));
+            });
+            out.textures_delta.clear();
+        };
+
+        render(&mut panel, &mut shared);
+        let entry0 = &panel.overlay_cache.as_ref().unwrap().entries[0];
+        assert_eq!(entry0.color, egui::Color32::RED);
+        let first_val_before = entry0.map.triples[0].2;
+
+        // Changing overlay color invalidates cache.
+        shared.comparisons.overlays[0].color = Some(egui::Color32::BLUE);
+        render(&mut panel, &mut shared);
+        assert_eq!(
+            panel.overlay_cache.as_ref().unwrap().entries[0].color,
+            egui::Color32::BLUE
+        );
+
+        // Changing value channel display transform invalidates cache and transforms values.
+        let vc = panel.value_channel.as_mut().unwrap();
+        vc.display_scale = 0.0;
+        vc.display_offset = 123.4;
+        vc.display_unit = Some("shifted".into());
+        render(&mut panel, &mut shared);
+        let first_val_after = panel.overlay_cache.as_ref().unwrap().entries[0].map.triples[0].2;
+        assert_ne!(first_val_before, first_val_after);
+        assert!((first_val_after - 123.4).abs() < 1e-6);
     }
 }

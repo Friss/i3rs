@@ -93,7 +93,6 @@ pub fn recording_context(shared: &SharedState, ld: Arc<i3rs_core::LdFile>) -> Sh
     context.channel_settings = shared.channel_settings.clone();
     context.channel_aliases = shared.channel_aliases.clone();
     context.recording_analyses = shared.recording_analyses.clone();
-    context.migrate_current_analysis();
     context.math_channels = shared
         .math_channels
         .iter()
@@ -109,6 +108,7 @@ pub fn recording_context(shared: &SharedState, ld: Arc<i3rs_core::LdFile>) -> Sh
             def
         })
         .collect();
+    context.migrate_current_analysis();
     context.sync_drag_math();
     context
 }
@@ -413,10 +413,10 @@ pub fn overlay_populations_in_range(
         }
         let context = match overlay.source {
             OverlaySource::MainSession => None,
-            OverlaySource::External(i) => comparisons
-                .sessions
-                .get(i)
-                .map(|s| recording_context_from_path(shared, s.ld_file.clone(), &s.path)),
+            OverlaySource::External(i) => comparisons.sessions.get(i).map(|s| {
+                shared.ensure_recording_migrated(&s.ld_file);
+                recording_context_from_path(shared, s.ld_file.clone(), &s.path)
+            }),
         };
         let source = context.as_ref().unwrap_or(shared);
         let lap = match overlay.source {
@@ -611,11 +611,17 @@ pub fn overlay_populations_in_range(
             range,
             channels,
             filter: crate::panels::distribution::PreparedFilter {
+                key: crate::panels::distribution::PreparedFilter::compute_key(
+                    gate_reference,
+                    &trusted_ranges,
+                    constant,
+                    true,
+                    gate.as_ref(),
+                ),
                 constant,
                 trusted_ranges,
                 gate,
                 available: true,
-                key: String::new(),
             },
         });
     }

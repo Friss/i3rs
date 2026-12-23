@@ -884,10 +884,7 @@ impl GraphPanel {
         self.retain_valid_overlay_state(shared);
         self.show_toolbar(ui, shared);
         for session in &mut self.overlay_sessions {
-            if let Some(analysis) = shared
-                .recording_analyses
-                .get(session.ld_file.recording_id())
-            {
+            if let Some(analysis) = shared.analysis_for_ld(&session.ld_file) {
                 session.laps = analysis.laps();
             }
             if self.x_axis_mode == GraphXAxis::Distance || self.view.show_time_variance {
@@ -1154,7 +1151,7 @@ impl GraphPanel {
                 )
                 .clicked()
             {
-                self.load_external_overlay();
+                self.load_external_overlay(shared);
                 self.lap_render_cache.clear();
                 self.needs_zoom_reset = true;
             }
@@ -1590,10 +1587,15 @@ impl GraphPanel {
             });
     }
 
-    fn load_external_overlay(&mut self) {
+    fn load_external_overlay(&mut self, shared: &mut SharedState) {
         if let Some(path) = crate::platform::pick_overlay_file()
             && let Some(session_idx) = self.load_external_overlay_path(path)
         {
+            if let Some(session) = self.overlay_sessions.get_mut(session_idx)
+                && let Some(analysis) = shared.analysis_for_ld(&session.ld_file)
+            {
+                session.laps = analysis.laps();
+            }
             let default_lap_idx = self
                 .overlay_sessions
                 .get(session_idx)

@@ -1045,6 +1045,7 @@ impl App {
                         let math_channel = config.create_definition(&mut self.shared);
                         self.shared.math_channels.push(math_channel);
                     }
+                    self.shared.migrate_current_analysis();
                     math_editor::evaluate_all_math_channels(&mut self.shared);
                     self.shared.invalidate_derived_caches();
 
@@ -1740,6 +1741,7 @@ impl App {
                             let math_channel = config.create_definition(&mut self.shared);
                             self.shared.math_channels.push(math_channel);
                         }
+                        self.shared.migrate_current_analysis();
                         math_editor::evaluate_all_math_channels(&mut self.shared);
                         self.shared.invalidate_derived_caches();
 
