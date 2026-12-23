@@ -360,27 +360,23 @@ impl OutputUi {
         log: &i3rs_core::log_index::IndexedLog,
         range: Option<usize>,
     ) -> Result<PathBuf, String> {
-        let mut analysis = shared
-            .snapshot_recording_analysis()
-            .get(&log.analysis.recording)
-            .cloned();
-        let needs_legacy_lookup = analysis.is_none() || log.analysis.recording.starts_with("ld:");
-        if needs_legacy_lookup
-            && (shared
-                .recording_analyses
-                .keys()
-                .any(|k| k.starts_with("ld:"))
-                || log.analysis.recording.starts_with("ld:"))
+        let mut lookup_key = log.analysis.recording.clone();
+        if (shared
+            .recording_analyses
+            .keys()
+            .any(|k| k.starts_with("ld:"))
+            || log.analysis.recording.starts_with("ld:"))
             && let Ok(ld) = LdFile::open(&log.path)
             && ld.matches_recording_id(&log.analysis.recording)
         {
             shared.ensure_recording_migrated(&ld);
-            analysis = shared
-                .snapshot_recording_analysis()
-                .get(ld.recording_id())
-                .cloned();
+            lookup_key = ld.recording_id().to_owned();
         }
-        let analysis = analysis.unwrap_or_else(|| log.analysis.clone());
+        let analysis = shared
+            .snapshot_recording_analysis()
+            .get(&lookup_key)
+            .cloned()
+            .unwrap_or_else(|| log.analysis.clone());
         let range = indexed_range(&log.analysis, &analysis, range)?;
         let range_id = range.map(|i| analysis.ranges[i].id.clone());
         self.pending_main = Some((log.path.clone(), analysis, range_id));

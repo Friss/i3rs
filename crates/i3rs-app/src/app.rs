@@ -381,7 +381,7 @@ impl App {
         let ld = Arc::new(loaded.ld);
         self.shared.laps = loaded.laps;
         self.shared.data_duration = Some(loaded.data_duration);
-        self.shared.ld_file = Some(ld);
+        self.shared.ld_file = Some(ld.clone());
         self.shared.ld_path = loaded.ld_path;
         self.shared.selected_lap = None;
         self.shared.cursor_time = None;
@@ -391,6 +391,7 @@ impl App {
         self.shared.zoom_range = Some((0.0, loaded.data_duration));
         self.shared.invalidate_session_caches();
         let detected = self.shared.laps.clone();
+        self.shared.ensure_recording_migrated(&ld);
         if let Some(analysis) = loaded.analysis {
             self.shared
                 .recording_analyses
@@ -3271,5 +3272,42 @@ mod tests {
         );
         assert_eq!(app.popped_out_track_maps[0].window.size, [700., 500.]);
         assert_eq!(app.worksheets[0].dock_state.iter_all_tabs().count(), 2);
+    }
+    #[test]
+    fn legacy_workspace_entry_migrates_before_sidecar_on_session_open() {
+        let mut app = test_app(
+            SharedState::new(),
+            vec![worksheet_with_tabs(vec![PanelTab::Graph(GraphPanel::new(
+                1, "Graph",
+            ))])],
+        );
+        let mut loaded = load_session_from_path(TEST_LD.into()).unwrap();
+        let legacy_id = loaded.ld.legacy_recording_id().to_owned();
+        let new_id = loaded.ld.recording_id().to_owned();
+
+        let mut workspace_legacy = i3rs_core::ranges::RecordingAnalysis::from_laps(
+            legacy_id.clone(),
+            loaded.data_duration,
+            &[],
+        );
+        workspace_legacy.details.notes = "Workspace wins".into();
+        app.shared
+            .recording_analyses
+            .insert(legacy_id.clone(), workspace_legacy);
+
+        let mut sidecar = i3rs_core::ranges::RecordingAnalysis::from_laps(
+            new_id.clone(),
+            loaded.data_duration,
+            &[],
+        );
+        sidecar.details.notes = "Sidecar loses".into();
+        loaded.analysis = Some(sidecar);
+
+        app.install_loaded_session(loaded, None);
+        assert!(!app.shared.recording_analyses.contains_key(&legacy_id));
+        assert_eq!(
+            app.shared.current_analysis().unwrap().details.notes,
+            "Workspace wins"
+        );
     }
 }

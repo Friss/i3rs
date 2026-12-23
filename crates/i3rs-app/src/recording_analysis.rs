@@ -153,10 +153,8 @@ impl SharedState {
         changed
     }
     pub(crate) fn ensure_recording_migrated(&mut self, ld: &i3rs_core::LdFile) {
-        let key = ld.recording_id().to_string();
-        if !self.recording_analyses.contains_key(&key)
-            && self.recording_analyses.keys().any(|k| k.starts_with("ld:"))
-        {
+        if self.recording_analyses.keys().any(|k| k.starts_with("ld:")) {
+            let key = ld.recording_id().to_string();
             let legacy_key = ld.legacy_recording_id().to_string();
             if let Some(mut analysis) = self.recording_analyses.remove(&legacy_key) {
                 match analysis.migrate_sample_clock(ld) {
@@ -592,5 +590,28 @@ mod tests {
             |ui| editor.show(ui.ctx(), &mut shared),
         );
         output.textures_delta.clear();
+    }
+    #[test]
+    fn legacy_workspace_analysis_replaces_existing_ld2_entry_for_same_recording() {
+        let mut shared = state();
+        let ld = shared.ld_file.clone().unwrap();
+        let legacy_id = ld.legacy_recording_id().to_owned();
+        let new_id = ld.recording_id().to_owned();
+        assert!(shared.recording_analyses.contains_key(&new_id));
+        shared
+            .recording_analyses
+            .get_mut(&new_id)
+            .unwrap()
+            .details
+            .notes = "Stale session entry".into();
+
+        let mut legacy = RecordingAnalysis::from_laps(legacy_id.clone(), ld.duration_secs(), &[]);
+        legacy.details.notes = "Legacy workspace edit".into();
+        shared.recording_analyses.insert(legacy_id.clone(), legacy);
+
+        let resolved = shared.analysis_for_ld(&ld).unwrap();
+        assert_eq!(resolved.recording, new_id);
+        assert_eq!(resolved.details.notes, "Legacy workspace edit");
+        assert!(!shared.recording_analyses.contains_key(&legacy_id));
     }
 }

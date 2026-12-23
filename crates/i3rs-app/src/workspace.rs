@@ -1113,24 +1113,32 @@ pub(crate) fn restore_track_sections(workspace: &WorkspaceFile, shared: &mut Sha
                 }
             }
         }
-        let matched_analysis = workspace
-            .recording_analyses
-            .get(shared.recording_key())
-            .cloned()
-            .or_else(|| {
-                if !workspace
+        let matched_analysis =
+            if let Some(analysis) = workspace.recording_analyses.get(shared.recording_key()) {
+                if shared
                     .recording_analyses
                     .keys()
                     .any(|k| k.starts_with("ld:"))
+                    && let Some(ld) = shared.ld_file.clone()
                 {
-                    return None;
+                    let legacy_key = ld.legacy_recording_id().to_owned();
+                    shared.recording_analyses.remove(&legacy_key);
                 }
-                let ld = shared.ld_file.as_ref()?;
-                let legacy_key = ld.legacy_recording_id();
-                let analysis = workspace.recording_analyses.get(legacy_key)?.clone();
-                shared.recording_analyses.remove(legacy_key);
-                Some(analysis)
-            });
+                Some(analysis.clone())
+            } else if workspace
+                .recording_analyses
+                .keys()
+                .any(|k| k.starts_with("ld:"))
+            {
+                shared.ld_file.as_ref().and_then(|ld| {
+                    let legacy_key = ld.legacy_recording_id();
+                    let analysis = workspace.recording_analyses.get(legacy_key)?.clone();
+                    shared.recording_analyses.remove(legacy_key);
+                    Some(analysis)
+                })
+            } else {
+                None
+            };
         if let Some(analysis) = matched_analysis {
             let applied = shared.apply_recording_analysis(analysis);
             if let Err(error) = applied {
