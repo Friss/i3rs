@@ -1249,7 +1249,7 @@ impl TrackMapPanel {
 /// Quantize an RGBA rainbow color to 64-ish smooth discrete steps (16-level per channel)
 /// so consecutive samples along smooth gradients coalesce into long polylines.
 fn quantize_track_color(rgba: [u8; 4]) -> egui::Color32 {
-    let q = |c: u8| ((u16::from(c) + 8).min(255) & !15) as u8;
+    let q = |c: u8| ((u16::from(c) + 8) & !15).min(255) as u8;
     egui::Color32::from_rgb(q(rgba[0]), q(rgba[1]), q(rgba[2]))
 }
 
@@ -1379,41 +1379,47 @@ fn build_viewport_solid_segments(
         if segment.is_empty() {
             continue;
         }
+        if segment.len() == 1 {
+            let p = segment[0];
+            if p.x >= min_x && p.x <= max_x && p.y >= min_y && p.y <= max_y {
+                out.push(vec![p]);
+            }
+            continue;
+        }
         let mut cur: Vec<PlotPoint> = Vec::new();
         let mut last_emitted: Option<PlotPoint> = None;
-        for (i, &p) in segment.iter().enumerate() {
-            let in_view = p.x >= min_x && p.x <= max_x && p.y >= min_y && p.y <= max_y;
-            let is_end = i + 1 == segment.len();
-            if !in_view {
+        let pair_count = segment.len() - 1;
+        for (i, pair) in segment.windows(2).enumerate() {
+            let p0 = pair[0];
+            let p1 = pair[1];
+            let intersects = !(p0.x.max(p1.x) < min_x
+                || p0.x.min(p1.x) > max_x
+                || p0.y.max(p1.y) < min_y
+                || p0.y.min(p1.y) > max_y);
+            if !intersects {
                 if !cur.is_empty() {
-                    cur.push(p);
                     out.push(std::mem::take(&mut cur));
                     last_emitted = None;
                 }
                 continue;
             }
             if cur.is_empty() {
-                if i > 0 {
-                    cur.push(segment[i - 1]);
-                }
-                cur.push(p);
-                last_emitted = Some(p);
+                cur.push(p0);
+                cur.push(p1);
+                last_emitted = Some(p1);
                 continue;
             }
-            if is_end {
-                cur.push(p);
-                last_emitted = Some(p);
-                continue;
+            let p1_outside = p1.x < min_x || p1.x > max_x || p1.y < min_y || p1.y > max_y;
+            let is_end = i + 1 == pair_count;
+            let far_enough = last_emitted.is_none_or(|prev| {
+                let dx = (p1.x - prev.x) * px_per_x;
+                let dy = (p1.y - prev.y) * px_per_y;
+                dx * dx + dy * dy >= min_dist_sq
+            });
+            if p1_outside || is_end || far_enough {
+                cur.push(p1);
+                last_emitted = Some(p1);
             }
-            if let Some(prev) = last_emitted {
-                let dx = (p.x - prev.x) * px_per_x;
-                let dy = (p.y - prev.y) * px_per_y;
-                if dx * dx + dy * dy < min_dist_sq {
-                    continue;
-                }
-            }
-            cur.push(p);
-            last_emitted = Some(p);
         }
         if !cur.is_empty() {
             out.push(cur);
@@ -2055,5 +2061,20 @@ mod tests {
             build_viewport_colored_runs(&cached.colored_segments, zoom_bounds, 800.0, 600.0);
         assert!(!zoomed.is_empty());
         assert!(zoomed.iter().flat_map(|r| &r.points).all(|p| p.x > 0.7));
+    }
+
+    #[test]
+    fn quantize_track_color_preserves_full_saturation_and_solid_cull_keeps_crossing_segments() {
+        assert_eq!(
+            quantize_track_color([255, 0, 128, 255]),
+            egui::Color32::from_rgb(255, 0, 128)
+        );
+        let segment = vec![PlotPoint::new(0.0, 0.0), PlotPoint::new(1.0, 0.0)];
+        let zoomed =
+            build_viewport_solid_segments(&[segment], ([0.4, -0.1], [0.6, 0.1]), 800.0, 600.0);
+        assert_eq!(zoomed.len(), 1);
+        assert_eq!(zoomed[0].len(), 2);
+        assert_eq!(zoomed[0][0], PlotPoint::new(0.0, 0.0));
+        assert_eq!(zoomed[0][1], PlotPoint::new(1.0, 0.0));
     }
 }

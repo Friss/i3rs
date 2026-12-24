@@ -87,10 +87,21 @@ struct MixtureOverlayKey {
     color_bands: ColorBands,
     show_trends: bool,
     trend_width_bits: u64,
+}
+
+#[derive(PartialEq)]
+struct MixtureOverlayDisplayKey {
+    overlay_generation: u64,
+    color_bands: ColorBands,
     main_x_bounds: (u64, u64),
     main_y_bounds: (u64, u64),
     grid_w: usize,
     grid_h: usize,
+}
+
+struct CachedMixtureOverlayDisplay {
+    key: MixtureOverlayDisplayKey,
+    entries: Vec<Vec<(f32, f32, u8)>>,
 }
 
 struct CachedMixtureOverlay {
@@ -98,7 +109,6 @@ struct CachedMixtureOverlay {
     color: egui::Color32,
     range: (f64, f64),
     map: Heatmap,
-    display_points: Vec<(f32, f32, u8)>,
     trends: Vec<Vec<i3rs_core::distribution::XIntervalAverage>>,
 }
 
@@ -129,10 +139,12 @@ pub struct MixtureMapPanel {
     pub minimum_y: Option<f64>,
     pub color_bands: ColorBands,
     generation: u64,
+    overlay_generation: u64,
     cache: Option<Box<HeatmapCache>>,
     scatter_display_cache: Option<CachedMixtureScatter>,
     trend_cache: Option<CachedMixtureTrends>,
     overlay_cache: Option<CachedMixtureOverlays>,
+    overlay_display_cache: Option<CachedMixtureOverlayDisplay>,
 }
 
 impl MixtureMapPanel {
@@ -154,10 +166,12 @@ impl MixtureMapPanel {
             minimum_y: None,
             color_bands: ColorBands::default(),
             generation: 0,
+            overlay_generation: 0,
             cache: None,
             scatter_display_cache: None,
             trend_cache: None,
             overlay_cache: None,
+            overlay_display_cache: None,
         }
     }
 
@@ -173,6 +187,7 @@ impl MixtureMapPanel {
         self.scatter_display_cache = None;
         self.trend_cache = None;
         self.overlay_cache = None;
+        self.overlay_display_cache = None;
     }
 
     fn add_channel(&mut self, channel_id: ChannelId, shared: &SharedState) {
@@ -472,12 +487,6 @@ impl MixtureMapPanel {
         let heatmap = &self.cache.as_ref().unwrap().heatmap;
         let overlays =
             crate::comparison::overlay_populations(shared, &[x_ch, y_ch, v_ch], &self.filter);
-        let available_preview = ui.available_rect_before_wrap();
-        let margin = 50.0;
-        let preview_w = (available_preview.width() - margin - 145.0).max(1.0);
-        let preview_h = (available_preview.height() - 24.0 - margin).max(1.0);
-        let preview_grid_w = (preview_w.ceil() as usize).clamp(1, MIXTURE_MAX_GRID_DIM);
-        let preview_grid_h = (preview_h.ceil() as usize).clamp(1, MIXTURE_MAX_GRID_DIM);
         let overlay_key = MixtureOverlayKey {
             overlays: overlays
                 .iter()
@@ -501,10 +510,6 @@ impl MixtureMapPanel {
             color_bands: self.color_bands,
             show_trends: self.show_trends,
             trend_width_bits: self.trend_width.to_bits(),
-            main_x_bounds: (heatmap.x_min.to_bits(), heatmap.x_max.to_bits()),
-            main_y_bounds: (heatmap.y_min.to_bits(), heatmap.y_max.to_bits()),
-            grid_w: preview_grid_w,
-            grid_h: preview_grid_h,
         };
         if self
             .overlay_cache
@@ -543,16 +548,6 @@ impl MixtureMapPanel {
                                         .unwrap_or(false)))
                         },
                     );
-                    let display_points = build_dedup_mixture_points(
-                        &map.triples,
-                        (heatmap.x_min, heatmap.x_max),
-                        (heatmap.y_min, heatmap.y_max),
-                        self.color_bands,
-                        preview_grid_w,
-                        preview_grid_h,
-                        true,
-                    )
-                    .1;
                     let trends = if self.show_trends {
                         band_trends(&map, self.color_bands, self.trend_width)
                     } else {
@@ -563,16 +558,18 @@ impl MixtureMapPanel {
                         color: overlay.color,
                         range: overlay.range,
                         map,
-                        display_points,
                         trends,
                     }
                 })
                 .collect();
+            self.overlay_generation = self.overlay_generation.wrapping_add(1);
             self.overlay_cache = Some(CachedMixtureOverlays {
                 key: overlay_key,
                 entries,
             });
+            self.overlay_display_cache = None;
         }
+        let overlay_generation = self.overlay_generation;
         let overlay_entries = &self.overlay_cache.as_ref().unwrap().entries;
         for entry in overlay_entries {
             ui.colored_label(
@@ -662,6 +659,7 @@ impl MixtureMapPanel {
             }
         });
         let available = ui.available_rect_before_wrap();
+        let margin = 50.0;
         let plot_rect = egui::Rect::from_min_max(
             egui::pos2(available.min.x + margin, available.min.y + 24.0),
             egui::pos2(available.max.x - 145.0, available.max.y - margin),
@@ -770,9 +768,43 @@ impl MixtureMapPanel {
             scatter_counts = Vec::new();
             &scatter_counts
         };
-        for entry in overlay_entries {
+        let overlay_display_key = MixtureOverlayDisplayKey {
+            overlay_generation,
+            color_bands: self.color_bands,
+            main_x_bounds: (heatmap.x_min.to_bits(), heatmap.x_max.to_bits()),
+            main_y_bounds: (heatmap.y_min.to_bits(), heatmap.y_max.to_bits()),
+            grid_w,
+            grid_h,
+        };
+        if self
+            .overlay_display_cache
+            .as_ref()
+            .is_none_or(|c| c.key != overlay_display_key)
+        {
+            let entries = overlay_entries
+                .iter()
+                .map(|entry| {
+                    build_dedup_mixture_points(
+                        &entry.map.triples,
+                        (heatmap.x_min, heatmap.x_max),
+                        (heatmap.y_min, heatmap.y_max),
+                        self.color_bands,
+                        grid_w,
+                        grid_h,
+                        true,
+                    )
+                    .1
+                })
+                .collect();
+            self.overlay_display_cache = Some(CachedMixtureOverlayDisplay {
+                key: overlay_display_key,
+                entries,
+            });
+        }
+        let overlay_display = &self.overlay_display_cache.as_ref().unwrap().entries;
+        for (entry, display_points) in overlay_entries.iter().zip(overlay_display.iter()) {
             let stroke = egui::Stroke::new(1., entry.color);
-            for &(u, v, band) in &entry.display_points {
+            for &(u, v, band) in display_points {
                 if band_visible.get(band as usize).copied().unwrap_or(false) {
                     painter.circle_stroke(norm_to_screen(u, v), 2.0, stroke);
                 }
@@ -1818,5 +1850,88 @@ mod band_trend_tests {
         let first_val_after = panel.overlay_cache.as_ref().unwrap().entries[0].map.triples[0].2;
         assert_ne!(first_val_before, first_val_after);
         assert!((first_val_after - 123.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resize_updates_overlay_display_cache_without_rebuilding_overlay_heatmaps() {
+        use crate::panels::graph::{LapOverlay, OverlaySource};
+        use crate::state::ChannelId;
+
+        let ld = std::sync::Arc::new(
+            i3rs_core::LdFile::open(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../test_data/VIR_LAP.ld"
+            ))
+            .unwrap(),
+        );
+        let mut shared = SharedState::new();
+        shared.ld_file = Some(ld.clone());
+        shared.data_duration = Some(ld.duration_secs());
+        for idx in [1, 4, 5] {
+            let data = ld.read_channel_data(&ld.channels[idx]).unwrap();
+            let stats = crate::state::ChannelStats {
+                min: data.iter().copied().fold(f64::INFINITY, f64::min),
+                max: data.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                avg: if data.is_empty() {
+                    0.0
+                } else {
+                    data.iter().sum::<f64>() / data.len() as f64
+                },
+            };
+            shared.store_decoded_physical_channel(idx, data, stats);
+        }
+        let laps = i3rs_core::detect_laps(&ld);
+        shared.activate_recording_analysis(&laps);
+        shared.select_lap(Some(0));
+        shared.comparisons.main_lap = Some(0);
+        shared.comparisons.overlays.push(LapOverlay {
+            alignment_valid: true,
+            gps_align: false,
+            visible: true,
+            color: Some(egui::Color32::RED),
+            source: OverlaySource::MainSession,
+            lap_idx: 0,
+            manual_offset: 0.0,
+            stretch_to_reference: false,
+        });
+
+        let mut panel = MixtureMapPanel::new(2, "Resize cache test");
+        panel.x_channel = create_plotted_channel(ChannelId::Physical(1), &shared, 0);
+        panel.y_channel = create_plotted_channel(ChannelId::Physical(4), &shared, 1);
+        panel.value_channel = create_plotted_channel(ChannelId::Physical(5), &shared, 2);
+
+        let ctx = egui::Context::default();
+        let render = |panel: &mut MixtureMapPanel, shared: &mut SharedState, size: [f32; 2]| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(size[0], size[1]),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| panel.ui(ui, shared));
+                },
+            );
+            out.textures_delta.clear();
+        };
+
+        render(&mut panel, &mut shared, [800.0, 600.0]);
+        let gen_before = panel.overlay_generation;
+        let disp_key_before = (
+            panel.overlay_display_cache.as_ref().unwrap().key.grid_w,
+            panel.overlay_display_cache.as_ref().unwrap().key.grid_h,
+        );
+
+        render(&mut panel, &mut shared, [1000.0, 700.0]);
+        let gen_after = panel.overlay_generation;
+        let disp_key_after = (
+            panel.overlay_display_cache.as_ref().unwrap().key.grid_w,
+            panel.overlay_display_cache.as_ref().unwrap().key.grid_h,
+        );
+
+        assert_eq!(gen_before, gen_after);
+        assert_ne!(disp_key_before, disp_key_after);
     }
 }

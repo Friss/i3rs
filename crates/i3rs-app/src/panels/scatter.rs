@@ -115,10 +115,16 @@ struct CachedScatterOverlays {
 struct ScatterDisplayKey {
     cache_generation: u64,
     color_bands_generation: u64,
+    overlay_generation: u64,
     density: bool,
     bounds_bits: [u64; 4],
     grid_w: usize,
     grid_h: usize,
+}
+
+struct CachedOverlayDisplay {
+    plain_points: Vec<PlotPoint>,
+    band_points: Vec<Vec<PlotPoint>>,
 }
 
 struct CachedScatterDisplay {
@@ -127,6 +133,7 @@ struct CachedScatterDisplay {
     band_points: Vec<Vec<PlotPoint>>,
     density_plain: DensityGroups,
     density_bands: Vec<DensityGroups>,
+    overlays: Vec<CachedOverlayDisplay>,
 }
 
 #[derive(Clone, Copy)]
@@ -161,6 +168,7 @@ pub struct ScatterPanel {
     pub lock_bounds: bool,
     generation: u64,
     color_band_generation: u64,
+    overlay_generation: u64,
     cache: Option<ScatterCache>,
     interval_cache: Option<CachedIntervalAverages>,
     color_band_cache: Option<CachedScatterColorBands>,
@@ -190,6 +198,7 @@ impl ScatterPanel {
             lock_bounds: false,
             generation: 0,
             color_band_generation: 0,
+            overlay_generation: 0,
             cache: None,
             interval_cache: None,
             color_band_cache: None,
@@ -579,11 +588,14 @@ impl ScatterPanel {
                     }
                 })
                 .collect();
+            self.overlay_generation = self.overlay_generation.wrapping_add(1);
             self.overlay_cache = Some(CachedScatterOverlays {
                 key: overlay_key,
                 entries,
             });
+            self.display_cache = None;
         }
+        let overlay_generation = self.overlay_generation;
         if self.density
             && let Some(overlay_cache) = &mut self.overlay_cache
         {
@@ -823,6 +835,7 @@ impl ScatterPanel {
             let display_key = ScatterDisplayKey {
                 cache_generation,
                 color_bands_generation,
+                overlay_generation,
                 density: self.density,
                 bounds_bits,
                 grid_w,
@@ -854,13 +867,7 @@ impl ScatterPanel {
                         .iter()
                         .map(|b| {
                             if b.len() > SCATTER_DEDUP_THRESHOLD {
-                                deduplicate_scatter_points(
-                                    b,
-                                    plot_bounds,
-                                    grid_w,
-                                    grid_h,
-                                    data_bounds_opt,
-                                )
+                                deduplicate_scatter_points(b, plot_bounds, grid_w, grid_h)
                             } else {
                                 Vec::new()
                             }
@@ -868,16 +875,56 @@ impl ScatterPanel {
                         .collect();
                     (Vec::new(), dedup_bands, Vec::new(), Vec::new())
                 } else if plot_points.len() > SCATTER_DEDUP_THRESHOLD {
-                    let dedup = deduplicate_scatter_points(
-                        plot_points,
-                        plot_bounds,
-                        grid_w,
-                        grid_h,
-                        data_bounds_opt,
-                    );
+                    let dedup =
+                        deduplicate_scatter_points(plot_points, plot_bounds, grid_w, grid_h);
                     (dedup, Vec::new(), Vec::new(), Vec::new())
                 } else {
                     (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                };
+                let overlays = if self.density {
+                    Vec::new()
+                } else {
+                    overlay_entries
+                        .iter()
+                        .map(|overlay| {
+                            if let Some(bands) = &overlay.bands {
+                                let band_points = bands
+                                    .iter()
+                                    .map(|values| {
+                                        if values.len() > SCATTER_DEDUP_THRESHOLD {
+                                            deduplicate_scatter_points(
+                                                values,
+                                                plot_bounds,
+                                                grid_w,
+                                                grid_h,
+                                            )
+                                        } else {
+                                            Vec::new()
+                                        }
+                                    })
+                                    .collect();
+                                CachedOverlayDisplay {
+                                    plain_points: Vec::new(),
+                                    band_points,
+                                }
+                            } else if overlay.plot_points.len() > SCATTER_DEDUP_THRESHOLD {
+                                CachedOverlayDisplay {
+                                    plain_points: deduplicate_scatter_points(
+                                        &overlay.plot_points,
+                                        plot_bounds,
+                                        grid_w,
+                                        grid_h,
+                                    ),
+                                    band_points: Vec::new(),
+                                }
+                            } else {
+                                CachedOverlayDisplay {
+                                    plain_points: Vec::new(),
+                                    band_points: Vec::new(),
+                                }
+                            }
+                        })
+                        .collect()
                 };
                 *display_cache = Some(CachedScatterDisplay {
                     key: display_key,
@@ -885,11 +932,12 @@ impl ScatterPanel {
                     band_points,
                     density_plain,
                     density_bands,
+                    overlays,
                 });
             }
             let display = display_cache.as_ref().unwrap();
 
-            for overlay in overlay_entries {
+            for (overlay_idx, overlay) in overlay_entries.iter().enumerate() {
                 if self.show_regression
                     && let Some(r) = &overlay.fit
                 {
@@ -943,28 +991,17 @@ impl ScatterPanel {
                             self.color_bands.label(band),
                             values.len()
                         );
-                        if values.len() > SCATTER_DEDUP_THRESHOLD {
-                            let dedup = deduplicate_scatter_points(
-                                values,
-                                plot_bounds,
-                                grid_w,
-                                grid_h,
-                                None,
-                            );
-                            plot_ui.points(
-                                Points::new(name, PlotPoints::Owned(dedup))
-                                    .radius(point_size)
-                                    .filled(false)
-                                    .color(self.band_presentation.color(self.color_bands, band)),
-                            );
+                        let slice = if values.len() > SCATTER_DEDUP_THRESHOLD {
+                            display.overlays[overlay_idx].band_points[band].as_slice()
                         } else {
-                            plot_ui.points(
-                                Points::new(name, PlotPoints::Borrowed(values.as_slice()))
-                                    .radius(point_size)
-                                    .filled(false)
-                                    .color(self.band_presentation.color(self.color_bands, band)),
-                            );
-                        }
+                            values.as_slice()
+                        };
+                        plot_ui.points(
+                            Points::new(name, PlotPoints::Borrowed(slice))
+                                .radius(point_size)
+                                .filled(false)
+                                .color(self.band_presentation.color(self.color_bands, band)),
+                        );
                     }
                 } else if self.density {
                     if let Some(groups) = &overlay.density_plain {
@@ -978,26 +1015,16 @@ impl ScatterPanel {
                     }
                 } else {
                     let name = format!("{} · {} samples", overlay.label, overlay.points.len());
-                    if overlay.plot_points.len() > SCATTER_DEDUP_THRESHOLD {
-                        let dedup = deduplicate_scatter_points(
-                            &overlay.plot_points,
-                            plot_bounds,
-                            grid_w,
-                            grid_h,
-                            None,
-                        );
-                        plot_ui.points(
-                            Points::new(name, PlotPoints::Owned(dedup))
-                                .radius(point_size)
-                                .color(overlay.color),
-                        );
+                    let slice = if overlay.plot_points.len() > SCATTER_DEDUP_THRESHOLD {
+                        display.overlays[overlay_idx].plain_points.as_slice()
                     } else {
-                        plot_ui.points(
-                            Points::new(name, PlotPoints::Borrowed(overlay.plot_points.as_slice()))
-                                .radius(point_size)
-                                .color(overlay.color),
-                        );
-                    }
+                        overlay.plot_points.as_slice()
+                    };
+                    plot_ui.points(
+                        Points::new(name, PlotPoints::Borrowed(slice))
+                            .radius(point_size)
+                            .color(overlay.color),
+                    );
                 }
             }
             if self.show_interval_averages {
@@ -1440,7 +1467,6 @@ fn deduplicate_scatter_points(
     bounds: PlotBounds,
     grid_w: usize,
     grid_h: usize,
-    global_bounds: Option<((f64, f64), (f64, f64))>,
 ) -> Vec<PlotPoint> {
     if points.len() <= SCATTER_DEDUP_THRESHOLD || grid_w == 0 || grid_h == 0 {
         return points.to_vec();
@@ -1470,26 +1496,26 @@ fn deduplicate_scatter_points(
     let mut seen = vec![0u64; total_bits.div_ceil(64)];
     let mut out = Vec::with_capacity(points.len().min(total_bits.min(16_384)));
 
-    let mut min_x_pt = points[0];
-    let mut max_x_pt = points[0];
-    let mut min_y_pt = points[0];
-    let mut max_y_pt = points[0];
+    let mut min_x_pt: Option<PlotPoint> = None;
+    let mut max_x_pt: Option<PlotPoint> = None;
+    let mut min_y_pt: Option<PlotPoint> = None;
+    let mut max_y_pt: Option<PlotPoint> = None;
 
     for &pt in points {
         if !pt.x.is_finite() || !pt.y.is_finite() {
             continue;
         }
-        if pt.x < min_x_pt.x {
-            min_x_pt = pt;
+        if min_x_pt.is_none_or(|m| pt.x < m.x) {
+            min_x_pt = Some(pt);
         }
-        if pt.x > max_x_pt.x {
-            max_x_pt = pt;
+        if max_x_pt.is_none_or(|m| pt.x > m.x) {
+            max_x_pt = Some(pt);
         }
-        if pt.y < min_y_pt.y {
-            min_y_pt = pt;
+        if min_y_pt.is_none_or(|m| pt.y < m.y) {
+            min_y_pt = Some(pt);
         }
-        if pt.y > max_y_pt.y {
-            max_y_pt = pt;
+        if max_y_pt.is_none_or(|m| pt.y > m.y) {
+            max_y_pt = Some(pt);
         }
         if pt.x < x_min || pt.x > x_max || pt.y < y_min || pt.y > y_max {
             continue;
@@ -1507,8 +1533,10 @@ fn deduplicate_scatter_points(
 
     // Ensure the 4 global extrema remain present even if outside the current view
     // so egui_plot auto-bounds / double-click-to-reset stays exact.
-    let _ = global_bounds;
-    for extreme in [min_x_pt, max_x_pt, min_y_pt, max_y_pt] {
+    for extreme in [min_x_pt, max_x_pt, min_y_pt, max_y_pt]
+        .into_iter()
+        .flatten()
+    {
         if !out.contains(&extreme) {
             out.push(extreme);
         }
@@ -1608,14 +1636,21 @@ mod presentation_tests {
             })
             .collect();
         let bounds = PlotBounds::from_min_max([0.0, 0.0], [1.0, 1.0]);
-        let dedup = deduplicate_scatter_points(&points, bounds, 800, 600, data_bounds(&points));
+        let dedup = deduplicate_scatter_points(&points, bounds, 800, 600);
         assert!(dedup.len() < 12_000, "got {} points", dedup.len());
         assert_eq!(data_bounds(&dedup), data_bounds(&points));
+
+        // Leading NaN points must not stick as extrema.
+        let mut with_leading_nan = vec![PlotPoint::new(f64::NAN, f64::NAN); 10];
+        with_leading_nan.extend_from_slice(&points[..5_000]);
+        let dedup_nan = deduplicate_scatter_points(&with_leading_nan, bounds, 800, 600);
+        assert!(dedup_nan.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
+        assert_eq!(data_bounds(&dedup_nan), data_bounds(&points[..5_000]));
 
         // Sparse sets pass through verbatim.
         let sparse: Vec<PlotPoint> = (0..100).map(|i| PlotPoint::new(i as f64, 0.0)).collect();
         assert_eq!(
-            deduplicate_scatter_points(&sparse, bounds, 800, 600, None),
+            deduplicate_scatter_points(&sparse, bounds, 800, 600),
             sparse
         );
     }
@@ -1782,6 +1817,111 @@ mod export_tests {
                 .points
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn overlay_display_points_are_cached_and_reused_across_frames() {
+        use crate::panels::graph::{LapOverlay, OverlaySource};
+        use crate::state::ChannelId;
+
+        let n = 6_000usize;
+        let x_data: Vec<f64> = (0..n).map(|i| ((i * 17) % 100) as f64).collect();
+        let y_data: Vec<f64> = (0..n).map(|i| ((i * 31) % 100) as f64).collect();
+        let mut shared = SharedState::new();
+        shared.data_duration = Some(n as f64);
+        shared.laps = vec![i3rs_core::Lap {
+            number: 1,
+            name: "Lap 1".into(),
+            start_time: 0.0,
+            end_time: n as f64,
+        }];
+        shared.select_lap(Some(0));
+        shared.comparisons.main_lap = Some(0);
+        shared.comparisons.overlays.push(LapOverlay {
+            alignment_valid: true,
+            gps_align: false,
+            visible: true,
+            color: Some(egui::Color32::RED),
+            source: OverlaySource::MainSession,
+            lap_idx: 0,
+            manual_offset: 0.0,
+            stretch_to_reference: false,
+        });
+        shared.store_decoded_physical_channel(
+            0,
+            x_data,
+            crate::state::ChannelStats {
+                min: 0.0,
+                max: 99.0,
+                avg: 49.5,
+            },
+        );
+        shared.store_decoded_physical_channel(
+            1,
+            y_data,
+            crate::state::ChannelStats {
+                min: 0.0,
+                max: 99.0,
+                avg: 49.5,
+            },
+        );
+
+        let mut panel = ScatterPanel::new(2, "Overlay dedup cache");
+        panel.bounds_padding_frac = 0.10;
+        let make_math = |shared: &mut SharedState, name: &str, data: Vec<f64>| {
+            let mut mc = shared.create_math_channel_def(name.into(), "0".into(), "".into(), 2);
+            mc.data = Some(std::sync::Arc::from(data));
+            mc.freq = 1.0;
+            mc.options.output_freq = Some(1.0);
+            mc.cached_min = 0.0;
+            mc.cached_max = 99.0;
+            mc.cached_avg = 49.5;
+            let idx = shared.math_channels.len();
+            shared.math_channels.push(mc);
+            create_plotted_channel(ChannelId::Math(idx), shared, idx)
+        };
+        panel.x_channel = make_math(
+            &mut shared,
+            "X",
+            (0..n).map(|i| ((i * 17) % 100) as f64).collect(),
+        );
+        panel.y_channel = make_math(
+            &mut shared,
+            "Y",
+            (0..n).map(|i| ((i * 31) % 100) as f64).collect(),
+        );
+
+        let ctx = egui::Context::default();
+        let render = |panel: &mut ScatterPanel, shared: &mut SharedState| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| panel.ui(ui, shared));
+                },
+            );
+            out.textures_delta.clear();
+        };
+
+        render(&mut panel, &mut shared);
+        let first_ptr = panel.display_cache.as_ref().unwrap().overlays[0]
+            .plain_points
+            .as_ptr();
+        let first_len = panel.display_cache.as_ref().unwrap().overlays[0]
+            .plain_points
+            .len();
+        assert!(first_len > 0 && first_len < n);
+
+        render(&mut panel, &mut shared);
+        let second_ptr = panel.display_cache.as_ref().unwrap().overlays[0]
+            .plain_points
+            .as_ptr();
+        assert_eq!(first_ptr, second_ptr);
     }
 }
 
