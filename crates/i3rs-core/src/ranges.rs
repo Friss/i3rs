@@ -146,11 +146,16 @@ impl RecordingAnalysis {
     /// is left alone, so saving and reopening cannot scale timestamps twice.
     pub fn migrate_sample_clock(&mut self, ld: &crate::LdFile) -> Result<bool, String> {
         self.validate()?;
-        if self.recording != ld.recording_id() {
+        if !ld.matches_recording_id(&self.recording) {
             return Err("Analysis sidecar belongs to another recording".into());
         }
+        let id_migrated = self.recording != ld.recording_id();
         let duration = ld.duration_secs();
         if (self.duration - duration).abs() <= 1e-6 {
+            if id_migrated {
+                self.recording = ld.recording_id().into();
+                return Ok(true);
+            }
             return Ok(false);
         }
         let scale = ld.sample_clock_scale();
@@ -158,6 +163,7 @@ impl RecordingAnalysis {
             return Err("Analysis duration differs from this recording".into());
         }
         let mut migrated = self.clone();
+        migrated.recording = ld.recording_id().into();
         let time = |t: f64| {
             if t == self.duration {
                 duration

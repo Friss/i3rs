@@ -20,6 +20,58 @@ use crate::state_labels::state_channel_labels;
 const HEAD_SIZE: usize = 0x6E2;
 const CHAN_META_SIZE: usize = 120;
 const MAGIC_BYTE: u8 = 0x40;
+const ENUM_TABLE_PTR_OFFSET: usize = 0x690;
+const FAST_FINGERPRINT_FULL_LIMIT: usize = 131_072;
+const FAST_FINGERPRINT_WINDOW: usize = 4_096;
+const FAST_FINGERPRINT_SAMPLES: usize = 16;
+
+struct FastFingerprint128 {
+    h0: u64,
+    h1: u64,
+}
+
+impl FastFingerprint128 {
+    fn new() -> Self {
+        Self {
+            h0: 0x243f_6a88_85a3_08d3,
+            h1: 0x1319_8a2e_0370_7344,
+        }
+    }
+
+    fn mix64(mut x: u64) -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+
+    fn feed_u64(&mut self, value: u64) {
+        self.h0 = Self::mix64(self.h0 ^ value.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        self.h1 = Self::mix64(self.h1.rotate_left(27) ^ value.wrapping_mul(0x517c_c1b7_2722_0a95));
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        self.feed_u64(bytes.len() as u64);
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            let word = u64::from_le_bytes(chunk);
+            self.h0 = (self.h0 ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            self.h0 = self.h0.rotate_left(31) ^ self.h1;
+            self.h1 = (self.h1 ^ word.rotate_left(17)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            self.h1 = self.h1.rotate_left(23) ^ self.h0;
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.feed_u64(u64::from_le_bytes(tail));
+        }
+    }
+
+    fn finish(self) -> (u64, u64) {
+        let a = Self::mix64(self.h0 ^ self.h1.rotate_left(19));
+        let b = Self::mix64(self.h1 ^ a.rotate_left(29));
+        (a, b)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Binary read helpers (little-endian)
@@ -241,6 +293,7 @@ impl ChannelMeta {
 pub struct LdFile {
     backing: LdBacking,
     recording_id: std::sync::OnceLock<String>,
+    legacy_recording_id: std::sync::OnceLock<String>,
     pub session: Session,
     pub event: Event,
     pub channels: Vec<ChannelMeta>,
@@ -273,16 +326,60 @@ impl LdFile {
         sample_clock_scale(self.data())
     }
 
-    /// Stable content identity, computed lazily when recording-scoped analysis is used.
-    /// FNV-1a 128 is an identity fingerprint, not a cryptographic integrity check.
+    /// Stable content identity, computed lazily in O(1) pages when recording-scoped analysis is used.
+    /// Small files (<= 128 KiB) hash every byte; larger files hash header, metadata slices,
+    /// file size, and 16 strided 4 KiB windows including head and tail.
     pub fn recording_id(&self) -> &str {
         self.recording_id.get_or_init(|| {
+            let data = self.data();
+            let mut fp = FastFingerprint128::new();
+            fp.feed(b"i3rs:ld2");
+            fp.feed_u64(data.len() as u64);
+            if data.len() <= FAST_FINGERPRINT_FULL_LIMIT {
+                fp.feed(data);
+            } else {
+                fp.feed(&data[..HEAD_SIZE.min(data.len())]);
+                let event_ptr = read_u32(data, 0x24) as usize;
+                if event_ptr > 0 && event_ptr < data.len() {
+                    fp.feed(&data[event_ptr..(event_ptr + 4_096).min(data.len())]);
+                }
+                let chan_meta_ptr = read_u32(data, 0x08) as usize;
+                if chan_meta_ptr > 0 && chan_meta_ptr < data.len() {
+                    fp.feed(&data[chan_meta_ptr..(chan_meta_ptr + 32_768).min(data.len())]);
+                }
+                let max_start = data.len() - FAST_FINGERPRINT_WINDOW;
+                for k in 0..FAST_FINGERPRINT_SAMPLES {
+                    let start = (max_start as u128 * k as u128
+                        / (FAST_FINGERPRINT_SAMPLES - 1) as u128)
+                        as usize;
+                    fp.feed_u64(start as u64);
+                    fp.feed(&data[start..start + FAST_FINGERPRINT_WINDOW]);
+                }
+            }
+            let (h0, h1) = fp.finish();
+            format!("ld2:{h0:016x}{h1:016x}")
+        })
+    }
+
+    /// Legacy full-file FNV-1a 128 content identity (`ld:...`), computed lazily only
+    /// when matching or migrating previously saved sidecars/workspaces.
+    pub fn legacy_recording_id(&self) -> &str {
+        self.legacy_recording_id.get_or_init(|| {
             let mut hash = 0x6c62272e07bb014262b821756295c58du128;
             for byte in self.data() {
                 hash = (hash ^ *byte as u128).wrapping_mul(0x1000000000000000000013bu128);
             }
             format!("ld:{hash:032x}")
         })
+    }
+
+    /// Returns true if `id` matches the canonical `ld2:` identity, or falls back
+    /// to computing the legacy full-file `ld:` FNV-1a identity when `id` starts with `"ld:"`.
+    pub fn matches_recording_id(&self, id: &str) -> bool {
+        if id == self.recording_id() {
+            return true;
+        }
+        id.starts_with("ld:") && id == self.legacy_recording_id()
     }
 
     /// Open and parse a .ld file.
@@ -323,7 +420,13 @@ impl LdFile {
         let chan_data_ptr = read_u32(data, 0x0C);
         let event_ptr = read_u32(data, 0x24);
         let event = parse_event(data, event_ptr);
-        let enum_tables = parse_enum_tables(data, chan_data_ptr as usize);
+        let enum_table_ptr = read_u32(data, ENUM_TABLE_PTR_OFFSET);
+        let enum_tables = parse_enum_tables(
+            data,
+            chan_meta_ptr as usize,
+            chan_data_ptr as usize,
+            enum_table_ptr as usize,
+        );
         let channels = parse_channel_metadata(data, chan_meta_ptr, &enum_tables);
         let mut normalized_name_index = HashMap::new();
         for channel in &channels {
@@ -342,6 +445,7 @@ impl LdFile {
         Ok(LdFile {
             backing,
             recording_id: std::sync::OnceLock::new(),
+            legacy_recording_id: std::sync::OnceLock::new(),
             session,
             event,
             channels,
@@ -855,41 +959,48 @@ fn enum_scan_bounds(chan_data_ptr: usize, file_len: usize) -> (usize, usize) {
     (search_start, search_end)
 }
 
-/// Parse all enum tables embedded in the file.
-/// Returns a map from enum_id → (value → label).
-fn parse_enum_tables(data: &[u8], chan_data_ptr: usize) -> HashMap<u16, Arc<HashMap<i64, String>>> {
-    let mut tables: HashMap<u16, Arc<HashMap<i64, String>>> = HashMap::new();
+fn enum_fast_scan_bounds(
+    enum_table_ptr: usize,
+    chan_meta_ptr: usize,
+    chan_data_ptr: usize,
+    file_len: usize,
+) -> Option<(usize, usize)> {
+    let (fallback_start, fallback_end) = enum_scan_bounds(chan_data_ptr, file_len);
+    if enum_table_ptr >= fallback_start && enum_table_ptr < fallback_end {
+        let fast_end = if chan_meta_ptr > enum_table_ptr && chan_meta_ptr <= fallback_end {
+            chan_meta_ptr
+        } else {
+            fallback_end
+        };
+        Some((enum_table_ptr, fast_end))
+    } else {
+        None
+    }
+}
 
-    // Enum tables are in the ECU config section, after the raw sample data region.
-    // Each table starts with: [u16 count] [u16 type=2] [u16 enum_id]
-    // Followed by entries with marker bytes 03.
-    // We search for the pattern: [xx xx] [02 00] [xx xx] [03 00 00 00]
-    let (search_start, search_end) = enum_scan_bounds(chan_data_ptr, data.len());
+fn scan_enum_tables_in_range(
+    data: &[u8],
+    search_start: usize,
+    search_end: usize,
+) -> HashMap<u16, Arc<HashMap<i64, String>>> {
+    let mut tables: HashMap<u16, Arc<HashMap<i64, String>>> = HashMap::new();
+    let limit = search_end.min(data.len().saturating_sub(10));
 
     let mut pos = search_start;
-    while pos < search_end {
-        // Check for enum header: type field = 0x0002
-        let type_val = read_u16(data, pos + 2);
-        if type_val != 2 {
-            pos += 1;
-            continue;
-        }
-
-        // Check that it's followed by a 03-marker
-        if pos + 10 >= data.len() || data[pos + 6] != 0x03 || data[pos + 7] != 0x00 {
+    while pos < limit {
+        // Check for enum header: type field = 0x0002 followed by a 0x0003 marker.
+        if data[pos + 2] != 2 || data[pos + 3] != 0 || data[pos + 6] != 0x03 || data[pos + 7] != 0 {
             pos += 1;
             continue;
         }
 
         let count = read_u16(data, pos) as usize;
-        let enum_id = read_u16(data, pos + 4);
-
         if count == 0 || count > 500 {
             pos += 1;
             continue;
         }
 
-        // Scan forward to collect entries with 03-marker
+        let enum_id = read_u16(data, pos + 4);
         if let Some((entries, next_pos)) = scan_enum_entries(data, pos + 6, count) {
             tables.entry(enum_id).or_insert_with(|| Arc::new(entries));
             pos = next_pos;
@@ -900,6 +1011,29 @@ fn parse_enum_tables(data: &[u8], chan_data_ptr: usize) -> HashMap<u16, Arc<Hash
     }
 
     tables
+}
+
+/// Parse all enum tables embedded in the file.
+/// Returns a map from enum_id → (value → label).
+fn parse_enum_tables(
+    data: &[u8],
+    chan_meta_ptr: usize,
+    chan_data_ptr: usize,
+    enum_table_ptr: usize,
+) -> HashMap<u16, Arc<HashMap<i64, String>>> {
+    // M1 .ld files store a direct pointer to the enum-table block at header +0x690.
+    // Fast-path that slice first, falling back to the full metadata scan when absent/empty.
+    if let Some((start, end)) =
+        enum_fast_scan_bounds(enum_table_ptr, chan_meta_ptr, chan_data_ptr, data.len())
+    {
+        let tables = scan_enum_tables_in_range(data, start, end);
+        if !tables.is_empty() {
+            return tables;
+        }
+    }
+
+    let (search_start, search_end) = enum_scan_bounds(chan_data_ptr, data.len());
+    scan_enum_tables_in_range(data, search_start, search_end)
 }
 
 /// Scan forward from `start` collecting up to `expected` enum entries.
@@ -1254,6 +1388,84 @@ mod tests {
         assert_eq!(ld.duration_secs(), 100.0);
         ld.channels[1].freq = 0.0;
         assert_eq!(ld.duration_secs(), 0.0);
+    }
+
+    #[test]
+    fn recording_id_uses_fast_ld2_and_matches_legacy_id() {
+        let mut bytes = vec![0u8; 256 * 1024];
+        bytes[0] = MAGIC_BYTE;
+        let base = LdFile::from_bytes(bytes.clone()).unwrap();
+        let id = base.recording_id();
+        assert!(id.starts_with("ld2:"), "expected ld2: prefix, got {id}");
+        let legacy = base.legacy_recording_id();
+        assert!(legacy.starts_with("ld:"));
+        assert!(base.matches_recording_id(id));
+        assert!(base.matches_recording_id(legacy));
+        assert!(!base.matches_recording_id("ld:00000000000000000000000000000000"));
+        assert!(!base.matches_recording_id("ld2:00000000000000000000000000000000"));
+
+        // Modifying header, a strided middle window, tail, or file length must change the ID.
+        let mut mod_header = bytes.clone();
+        mod_header[10] ^= 1;
+        assert_ne!(LdFile::from_bytes(mod_header).unwrap().recording_id(), id);
+        let mut mod_tail = bytes.clone();
+        let last = mod_tail.len() - 1;
+        mod_tail[last] ^= 1;
+        assert_ne!(LdFile::from_bytes(mod_tail).unwrap().recording_id(), id);
+        let mut mod_len = bytes.clone();
+        mod_len.push(0);
+        assert_ne!(LdFile::from_bytes(mod_len).unwrap().recording_id(), id);
+        let mut mod_mid = bytes.clone();
+        let max_start = bytes.len() - FAST_FINGERPRINT_WINDOW;
+        let mid_start = (max_start as u128 * 8 / (FAST_FINGERPRINT_SAMPLES - 1) as u128) as usize;
+        mod_mid[mid_start + 17] ^= 1;
+        assert_ne!(LdFile::from_bytes(mod_mid).unwrap().recording_id(), id);
+
+        // Determinism between open() and from_bytes() on VIR_LAP.ld.
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../test_data/VIR_LAP.ld");
+        let opened = LdFile::open(path).unwrap();
+        let from_mem = LdFile::from_bytes(std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(opened.recording_id(), from_mem.recording_id());
+        assert_eq!(opened.legacy_recording_id(), from_mem.legacy_recording_id());
+    }
+
+    #[test]
+    fn legacy_recording_id_migrates_in_migrate_sample_clock_and_rejects_bad_duration() {
+        use crate::ranges::RecordingAnalysis;
+        let ld = LdFile::from_bytes(extended_fixture()).unwrap();
+        let mut analysis =
+            RecordingAnalysis::from_laps(ld.legacy_recording_id().into(), ld.duration_secs(), &[]);
+        assert!(analysis.migrate_sample_clock(&ld).unwrap());
+        assert_eq!(analysis.recording, ld.recording_id());
+        // Idempotent once migrated.
+        assert!(!analysis.migrate_sample_clock(&ld).unwrap());
+
+        let mut bad = RecordingAnalysis::from_laps(
+            ld.legacy_recording_id().into(),
+            ld.duration_secs() + 1.0,
+            &[],
+        );
+        let before = bad.recording.clone();
+        assert!(bad.migrate_sample_clock(&ld).is_err());
+        assert_eq!(bad.recording, before);
+    }
+
+    #[test]
+    fn enum_fast_path_matches_full_scan_and_falls_back_when_zero() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../test_data/VIR_LAP.ld");
+        let data = std::fs::read(path).unwrap();
+        let chan_meta_ptr = read_u32(&data, 0x08) as usize;
+        let chan_data_ptr = read_u32(&data, 0x0C) as usize;
+        let enum_table_ptr = read_u32(&data, ENUM_TABLE_PTR_OFFSET) as usize;
+        assert!(enum_table_ptr >= HEAD_SIZE);
+
+        let fast = parse_enum_tables(&data, chan_meta_ptr, chan_data_ptr, enum_table_ptr);
+        let fallback = parse_enum_tables(&data, chan_meta_ptr, chan_data_ptr, 0);
+        assert!(!fast.is_empty());
+        assert_eq!(fast.len(), fallback.len());
+        for (id, table) in &fallback {
+            assert_eq!(fast.get(id).map(Arc::as_ref), Some(table.as_ref()));
+        }
     }
 
     #[test]

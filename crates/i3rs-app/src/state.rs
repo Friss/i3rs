@@ -260,6 +260,7 @@ pub fn channel_preference_key(name: &str) -> String {
 pub struct DistanceAxisCache {
     pub data: Arc<[f64]>,
     pub freq: f64,
+    pub monotonic: bool,
 }
 
 pub const CHANNEL_COLORS: &[egui::Color32] = &[
@@ -348,6 +349,8 @@ pub struct SharedState {
     next_math_channel_id: u64,
 
     // Derived channel caches
+    pub(crate) channel_resolver_cache:
+        RefCell<Option<crate::channel_analysis::CachedChannelResolver>>,
     pub distance_axis_cache: Option<DistanceAxisCache>,
     pub decoded_channel_cache: RefCell<HashMap<usize, Arc<DecodedChannel>>>,
     pending_channel_decodes: RefCell<HashSet<usize>>,
@@ -480,6 +483,7 @@ impl SharedState {
             reference_lap: None,
             next_panel_id: 1,
             next_math_channel_id: 1,
+            channel_resolver_cache: RefCell::new(None),
             distance_axis_cache: None,
             decoded_channel_cache: RefCell::new(HashMap::new()),
             pending_channel_decodes: RefCell::new(HashSet::new()),
@@ -495,6 +499,7 @@ impl SharedState {
 
     pub fn invalidate_derived_caches(&mut self) {
         self.distance_axis_cache = None;
+        self.channel_resolver_cache.borrow_mut().take();
     }
 
     pub fn invalidate_correction_caches(&mut self) {

@@ -1,7 +1,38 @@
 //! Recording-aware channel resolution shared by maths, metadata and diagnostics.
 use crate::state::{ChannelId, SharedState};
-use i3rs_core::channels::{ChannelCandidate, ChannelKey, ChannelReference, ChannelResolution};
-use std::collections::{BTreeMap, VecDeque};
+use i3rs_core::channels::{
+    ChannelCandidate, ChannelKey, ChannelReference, ChannelResolution, ChannelResolver,
+};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResolverFingerprint {
+    ld_ptr: usize,
+    correction_flags: (bool, bool, bool),
+    math_len: usize,
+    math_hash: u64,
+    sources_len: usize,
+    sources_hash: u64,
+    mappings_len: usize,
+    mappings_hash: u64,
+    constants_len: usize,
+    constants_hash: u64,
+    settings_aliases_len: usize,
+    settings_aliases_hash: u64,
+    extra_aliases_len: usize,
+    extra_aliases_xor: u64,
+    extra_aliases_sum: u64,
+}
+
+pub(crate) struct CachedChannelResolver {
+    fingerprint: ResolverFingerprint,
+    resolver: ChannelResolver,
+    resolved_refs: HashMap<String, ChannelResolution>,
+    resolved_math: HashMap<String, Option<usize>>,
+}
 
 #[derive(Clone, Debug)]
 pub struct AnalysisMessage {
@@ -44,7 +75,88 @@ impl SharedState {
         self.analysis_messages.record(self.session_id, text.into());
     }
 
-    pub fn channel_catalog(&self) -> Vec<ChannelCandidate> {
+    fn resolver_fingerprint(&self) -> ResolverFingerprint {
+        let ld_ptr = self
+            .ld_file
+            .as_ref()
+            .map_or(0, |ld| Arc::as_ptr(ld) as usize);
+        let correction_flags = self.current_analysis().map_or((true, true, true), |a| {
+            (
+                a.corrections.speed_enabled,
+                a.corrections.distance_enabled,
+                a.corrections.gps_enabled,
+            )
+        });
+        let mut h = DefaultHasher::new();
+        for mc in &self.math_channels {
+            mc.id.hash(&mut h);
+            mc.name.hash(&mut h);
+            mc.options.source.hash(&mut h);
+            mc.options.recording.hash(&mut h);
+        }
+        let math_hash = h.finish();
+
+        let mut h = DefaultHasher::new();
+        for s in &self.channel_settings.sources {
+            s.name.hash(&mut h);
+            s.enabled.hash(&mut h);
+            s.priority.hash(&mut h);
+        }
+        let sources_hash = h.finish();
+
+        let mut h = DefaultHasher::new();
+        for m in &self.channel_settings.mappings {
+            m.original.hash(&mut h);
+            m.name.hash(&mut h);
+            m.recording.hash(&mut h);
+        }
+        let mappings_hash = h.finish();
+
+        let mut h = DefaultHasher::new();
+        for c in &self.channel_settings.constants {
+            c.name.hash(&mut h);
+            c.recording.hash(&mut h);
+        }
+        let constants_hash = h.finish();
+
+        let mut h = DefaultHasher::new();
+        for (k, v) in &self.channel_settings.aliases {
+            k.hash(&mut h);
+            v.hash(&mut h);
+        }
+        let settings_aliases_hash = h.finish();
+
+        let mut extra_aliases_xor = 0u64;
+        let mut extra_aliases_sum = 0u64;
+        for (k, v) in &self.channel_aliases {
+            let mut eh = DefaultHasher::new();
+            k.hash(&mut eh);
+            v.hash(&mut eh);
+            let entry = eh.finish();
+            extra_aliases_xor ^= entry;
+            extra_aliases_sum = extra_aliases_sum.wrapping_add(entry);
+        }
+
+        ResolverFingerprint {
+            ld_ptr,
+            correction_flags,
+            math_len: self.math_channels.len(),
+            math_hash,
+            sources_len: self.channel_settings.sources.len(),
+            sources_hash,
+            mappings_len: self.channel_settings.mappings.len(),
+            mappings_hash,
+            constants_len: self.channel_settings.constants.len(),
+            constants_hash,
+            settings_aliases_len: self.channel_settings.aliases.len(),
+            settings_aliases_hash,
+            extra_aliases_len: self.channel_aliases.len(),
+            extra_aliases_xor,
+            extra_aliases_sum,
+        }
+    }
+
+    fn build_channel_catalog(&self) -> Vec<ChannelCandidate> {
         let recording = self.recording_key();
         let mut catalog = Vec::new();
         if let Some(ld) = &self.ld_file {
@@ -69,11 +181,18 @@ impl SharedState {
                 }
             }
         }
-        let corrections = self.current_corrections();
+        let (speed_enabled, distance_enabled, gps_enabled) =
+            self.current_analysis().map_or((true, true, true), |a| {
+                (
+                    a.corrections.speed_enabled,
+                    a.corrections.distance_enabled,
+                    a.corrections.gps_enabled,
+                )
+            });
         for (name, enabled) in [
-            ("Corr Speed", corrections.speed_enabled),
-            ("Corr Dist", corrections.distance_enabled),
-            ("Corr GPS Speed", corrections.gps_enabled),
+            ("Corr Speed", speed_enabled),
+            ("Corr Dist", distance_enabled),
+            ("Corr GPS Speed", gps_enabled),
         ] {
             if enabled {
                 catalog.push(ChannelCandidate {
@@ -103,59 +222,89 @@ impl SharedState {
         catalog
     }
 
-    pub fn resolve_analysis_reference(&self, reference: &str) -> ChannelResolution {
-        let mut settings = self.channel_settings.clone();
-        for (alias, target) in &self.channel_aliases {
-            settings
-                .aliases
-                .entry(alias.clone())
-                .or_insert_with(|| vec![target.clone()]);
+    fn with_resolver_cache<R>(&self, f: impl FnOnce(&mut CachedChannelResolver) -> R) -> R {
+        let fingerprint = self.resolver_fingerprint();
+        let mut cache = self.channel_resolver_cache.borrow_mut();
+        let needs_rebuild = cache
+            .as_ref()
+            .is_none_or(|entry| entry.fingerprint != fingerprint);
+        if needs_rebuild {
+            let catalog = self.build_channel_catalog();
+            let resolver = ChannelResolver::new(
+                &self.channel_settings,
+                &self.channel_aliases,
+                self.recording_key(),
+                catalog,
+            );
+            *cache = Some(CachedChannelResolver {
+                fingerprint,
+                resolver,
+                resolved_refs: HashMap::new(),
+                resolved_math: HashMap::new(),
+            });
         }
-        let (source, name) = reference
-            .split_once("::")
-            .map_or((None, reference), |(s, n)| (Some(s.to_string()), n));
-        settings.resolve(
-            &ChannelReference {
-                name: name.into(),
-                source,
-                recording: None,
-            },
-            self.recording_key(),
-            &self.channel_catalog(),
-        )
+        f(cache.as_mut().unwrap())
+    }
+
+    pub fn cached_channel_catalog(&self) -> Arc<[ChannelCandidate]> {
+        self.with_resolver_cache(|entry| Arc::clone(entry.resolver.catalog()))
+    }
+
+    #[allow(dead_code)]
+    pub fn channel_catalog(&self) -> Vec<ChannelCandidate> {
+        self.cached_channel_catalog().to_vec()
+    }
+
+    pub fn resolve_analysis_reference(&self, reference: &str) -> ChannelResolution {
+        let recording = self.recording_key();
+        self.with_resolver_cache(|entry| {
+            if let Some(cached) = entry.resolved_refs.get(reference) {
+                return cached.clone();
+            }
+            let (source, name) = reference
+                .split_once("::")
+                .map_or((None, reference), |(s, n)| (Some(s.to_string()), n));
+            let resolution = entry.resolver.resolve(
+                &ChannelReference {
+                    name: name.into(),
+                    source,
+                    recording: None,
+                },
+                recording,
+            );
+            entry
+                .resolved_refs
+                .insert(reference.to_string(), resolution.clone());
+            resolution
+        })
     }
 
     pub fn resolved_math_index(&self, reference: &str) -> Option<usize> {
-        let mut settings = self.channel_settings.clone();
-        for (alias, target) in &self.channel_aliases {
-            settings
-                .aliases
-                .entry(alias.clone())
-                .or_insert_with(|| vec![target.clone()]);
-        }
-        let (source, name) = reference
-            .split_once("::")
-            .map_or((None, reference), |(s, n)| (Some(s.to_string()), n));
-        let catalog: Vec<_> = self
-            .channel_catalog()
-            .into_iter()
-            .filter(|c| matches!(c.key, ChannelKey::Derived(_)))
-            .collect();
-        match settings.resolve(
-            &ChannelReference {
-                name: name.into(),
-                source,
-                recording: None,
-            },
-            self.recording_key(),
-            &catalog,
-        ) {
-            ChannelResolution::Resolved {
-                key: ChannelKey::Derived(id),
-                ..
-            } => self.math_channel_index_by_id(id),
-            _ => None,
-        }
+        let recording = self.recording_key();
+        self.with_resolver_cache(|entry| {
+            if let Some(&cached) = entry.resolved_math.get(reference) {
+                return cached;
+            }
+            let (source, name) = reference
+                .split_once("::")
+                .map_or((None, reference), |(s, n)| (Some(s.to_string()), n));
+            let resolved = match entry.resolver.resolve_derived_only(
+                &ChannelReference {
+                    name: name.into(),
+                    source,
+                    recording: None,
+                },
+                recording,
+            ) {
+                ChannelResolution::Resolved {
+                    key: ChannelKey::Derived(id),
+                    ..
+                } => self.math_channel_index_by_id(id),
+                _ => None,
+            };
+            entry.resolved_math.insert(reference.to_string(), resolved);
+            resolved
+        })
     }
 
     pub fn channel_enabled(&self, id: ChannelId) -> bool {

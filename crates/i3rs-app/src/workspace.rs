@@ -1113,11 +1113,40 @@ pub(crate) fn restore_track_sections(workspace: &WorkspaceFile, shared: &mut Sha
                 }
             }
         }
-        if let Some(analysis) = workspace
+        let matched_analysis = if let Some(analysis) = workspace
             .recording_analyses
             .get(shared.recording_key())
-            .cloned()
+            .filter(|a| a.recording == shared.recording_key())
         {
+            if shared
+                .recording_analyses
+                .keys()
+                .any(|k| k.starts_with("ld:"))
+                && let Some(ld) = shared.ld_file.clone()
+            {
+                let legacy_key = ld.legacy_recording_id().to_owned();
+                shared.recording_analyses.remove(&legacy_key);
+            }
+            Some(analysis.clone())
+        } else if workspace
+            .recording_analyses
+            .keys()
+            .any(|k| k.starts_with("ld:"))
+        {
+            shared.ld_file.as_ref().and_then(|ld| {
+                let legacy_key = ld.legacy_recording_id();
+                let analysis = workspace
+                    .recording_analyses
+                    .get(legacy_key)
+                    .filter(|a| a.recording == legacy_key)?
+                    .clone();
+                shared.recording_analyses.remove(legacy_key);
+                Some(analysis)
+            })
+        } else {
+            None
+        };
+        if let Some(analysis) = matched_analysis {
             let applied = shared.apply_recording_analysis(analysis);
             if let Err(error) = applied {
                 shared.message(error);
@@ -1168,11 +1197,19 @@ pub fn load_workspace(
     // A newly opened export owns its selected range. A previous recording's
     // workbook index must not replace that identity, or become an invalid Main.
     let saved_main = main.filter(|i| *i < shared.laps.len());
-    let incoming_main = if workspace.carried_layout
-        || !workspace
+    let has_workspace_analysis = workspace
+        .recording_analyses
+        .contains_key(shared.recording_key())
+        || (workspace
             .recording_analyses
-            .contains_key(shared.recording_key())
-    {
+            .keys()
+            .any(|k| k.starts_with("ld:"))
+            && shared.ld_file.as_ref().is_some_and(|ld| {
+                workspace
+                    .recording_analyses
+                    .contains_key(ld.legacy_recording_id())
+            }));
+    let incoming_main = if workspace.carried_layout || !has_workspace_analysis {
         shared.current_analysis().and_then(|a| {
             a.selected_range
                 .as_ref()
@@ -1218,6 +1255,18 @@ pub fn load_workspace(
     shared.comparisons.sessions = loader.overlay_sessions;
     shared.channel_settings = workspace.channel_settings.clone();
     restore_track_sections(workspace, shared);
+    shared.migrate_current_analysis();
+    let overlay_lds: Vec<std::sync::Arc<i3rs_core::LdFile>> = shared
+        .comparisons
+        .sessions
+        .iter()
+        .map(|s| s.ld_file.clone())
+        .collect();
+    for (idx, ld) in overlay_lds.into_iter().enumerate() {
+        if let Some(analysis) = shared.analysis_for_ld(&ld) {
+            shared.comparisons.sessions[idx].laps = analysis.laps();
+        }
+    }
     if let Some(main) = main.filter(|i| *i < shared.laps.len()) {
         shared.select_lap(Some(main));
         shared.reference_lap = Some(main);
@@ -2147,6 +2196,139 @@ mod portable_component_tests {
             }
         }
         assert_eq!(slots, 12);
+    }
+
+    #[test]
+    fn legacy_recording_scopes_migrate_on_workspace_load_and_preserve_other_logs() {
+        use i3rs_core::channels::{ChannelMapping, SetupConstant};
+        use i3rs_core::ranges::RecordingAnalysis;
+        use std::sync::Arc;
+
+        let ld = Arc::new(
+            i3rs_core::LdFile::open(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../test_data/VIR_LAP.ld"
+            ))
+            .unwrap(),
+        );
+        let legacy_id = ld.legacy_recording_id().to_owned();
+        let new_id = ld.recording_id().to_owned();
+        assert!(legacy_id.starts_with("ld:"));
+        assert!(new_id.starts_with("ld2:"));
+        let other_legacy_id = "ld:00000000000000000000000000000000".to_owned();
+        let ch_name = ld.channels[0].name.clone();
+
+        let mut shared = SharedState::new();
+        shared.ld_file = Some(ld.clone());
+        shared.data_duration = Some(ld.duration_secs());
+        let mut ws = save_workspace(&[], 0, &shared);
+
+        let mut active_analysis =
+            RecordingAnalysis::from_laps(legacy_id.clone(), ld.duration_secs(), &[]);
+        active_analysis.details.notes = "Migrated active".into();
+        ws.recording_analyses
+            .insert(legacy_id.clone(), active_analysis);
+        let other_analysis = RecordingAnalysis::from_laps(other_legacy_id.clone(), 10.0, &[]);
+        ws.recording_analyses
+            .insert(other_legacy_id.clone(), other_analysis);
+
+        ws.channel_settings.mappings.push(ChannelMapping {
+            original: ch_name.clone(),
+            name: "RenamedActive".into(),
+            unit: Some("custom".into()),
+            interpolation: i3rs_core::Interpolation::Previous,
+            recording: Some(legacy_id.clone()),
+            ..Default::default()
+        });
+        ws.channel_settings.mappings.push(ChannelMapping {
+            original: ch_name.clone(),
+            name: "OtherMapping".into(),
+            unit: None,
+            interpolation: i3rs_core::Interpolation::Linear,
+            recording: Some(other_legacy_id.clone()),
+            ..Default::default()
+        });
+        ws.channel_settings.constants.push(SetupConstant {
+            name: "FuelBias".into(),
+            value: 42.0,
+            unit: "L".into(),
+            comment: String::new(),
+            recording: legacy_id.clone(),
+        });
+        ws.channel_settings.constants.push(SetupConstant {
+            name: "OtherConst".into(),
+            value: 7.0,
+            unit: "L".into(),
+            comment: String::new(),
+            recording: other_legacy_id.clone(),
+        });
+
+        let mut scoped_math =
+            shared.create_math_channel_def("ScopedMath".into(), "1".into(), "".into(), 2);
+        scoped_math.options.recording = Some(legacy_id.clone());
+        let mut other_math =
+            shared.create_math_channel_def("OtherMath".into(), "2".into(), "".into(), 2);
+        other_math.options.recording = Some(other_legacy_id.clone());
+        shared.math_channels = vec![scoped_math, other_math];
+
+        load_workspace(&ws, &mut shared);
+
+        assert!(shared.recording_analyses.contains_key(&new_id));
+        assert!(!shared.recording_analyses.contains_key(&legacy_id));
+        assert_eq!(
+            shared.current_analysis().unwrap().details.notes,
+            "Migrated active"
+        );
+        assert!(shared.recording_analyses.contains_key(&other_legacy_id));
+
+        assert_eq!(
+            shared
+                .channel_settings
+                .mapping(&ch_name, &new_id)
+                .map(|m| m.name.as_str()),
+            Some("RenamedActive")
+        );
+        assert_eq!(
+            shared
+                .channel_settings
+                .mapping(&ch_name, &other_legacy_id)
+                .map(|m| m.name.as_str()),
+            Some("OtherMapping")
+        );
+        assert!(matches!(
+            shared.resolve_analysis_reference("FuelBias"),
+            i3rs_core::ChannelResolution::Resolved { .. }
+        ));
+        assert!(!matches!(
+            shared.resolve_analysis_reference("OtherConst"),
+            i3rs_core::ChannelResolution::Resolved { .. }
+        ));
+        assert_eq!(
+            shared.math_channels[0].options.recording.as_deref(),
+            Some(new_id.as_str())
+        );
+        assert_eq!(
+            shared.math_channels[1].options.recording.as_deref(),
+            Some(other_legacy_id.as_str())
+        );
+
+        // Also verify opening the .ld after settings/math are loaded migrates scopes via activate_recording_analysis.
+        let mut late_open = SharedState::new();
+        late_open.channel_settings.constants.push(SetupConstant {
+            name: "LateConst".into(),
+            value: 9.0,
+            unit: "".into(),
+            comment: String::new(),
+            recording: legacy_id,
+        });
+        late_open.ld_file = Some(ld.clone());
+        late_open.data_duration = Some(ld.duration_secs());
+        late_open.activate_recording_analysis(&[]);
+        assert_eq!(late_open.channel_settings.constants[0].recording, new_id);
+        assert!(matches!(
+            late_open.resolve_analysis_reference("LateConst"),
+            i3rs_core::ChannelResolution::Resolved { .. }
+        ));
     }
 }
 

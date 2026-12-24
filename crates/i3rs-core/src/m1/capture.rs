@@ -26,7 +26,7 @@ mod recovery;
 #[cfg(test)]
 #[path = "capture/recovery_tests.rs"]
 mod recovery_tests;
-use recovery::{CommittedRecord, RecoveringReader, RecoverySettings};
+use recovery::{CommittedRecord, CommittedValidationSet, RecoveringReader, RecoverySettings};
 
 pub const RAW_CAPTURE_FORMAT: &str = "i3rs.m1.raw-capture.v1";
 const LOG_INFO_SELECTOR: u32 = 0x0001_0062;
@@ -209,8 +209,9 @@ pub struct CaptureProgress {
 /// Byte limits include initial/fallback/final info, configuration, recovery
 /// verification and requested UPLOAD data whose reply may have been lost.
 /// After initial inspection succeeds, transient reads can reconnect up to the
-/// global max_reconnects limit. Each reconnect rechecks permissions, exact info
-/// and every committed record before restarting the interrupted record.
+/// global max_reconnects limit. Each reconnect rechecks permissions, exact info,
+/// configuration records, and boundary (first and last) committed sectors per
+/// logging system before restarting the interrupted record.
 /// A disconnect failure after acquisition is a diagnostic, not lost data.
 pub fn download_raw(
     endpoint: SocketAddr,
@@ -1089,7 +1090,7 @@ struct SaveJob {
 
 enum WriterCommand {
     Save(SaveJob),
-    Flush(mpsc::SyncSender<Result<Vec<CommittedRecord>, CaptureErrorKind>>),
+    Flush(mpsc::SyncSender<Result<CommittedValidationSet, CaptureErrorKind>>),
 }
 
 struct WriterState {
@@ -1119,7 +1120,7 @@ impl RecordWriter {
             .spawn(move || {
                 let mut files = Vec::new();
                 let mut total_bytes = 0u64;
-                let mut pending_commits = Vec::new();
+                let mut pending_commits = CommittedValidationSet::default();
                 let mut error: Option<CaptureErrorKind> = None;
                 let mut since_checkpoint = 0usize;
                 let mut last_checkpoint = Instant::now();
@@ -1143,7 +1144,7 @@ impl RecordWriter {
                                 Ok(()) => {
                                     if let Some((extension, address)) = job.commit {
                                         pending_commits.push(CommittedRecord::from_bytes(
-                                            extension, address, job.name, &job.bytes,
+                                            extension, address, job.system, job.name, &job.bytes,
                                         ));
                                     }
                                     since_checkpoint += 1;
@@ -1218,9 +1219,9 @@ impl RecordWriter {
         Ok(())
     }
 
-    fn flush(&mut self) -> Result<Vec<CommittedRecord>, CaptureErrorKind> {
+    fn flush(&mut self) -> Result<CommittedValidationSet, CaptureErrorKind> {
         let Some(tx) = &self.tx else {
-            return Ok(Vec::new());
+            return Ok(CommittedValidationSet::default());
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         if tx.send(WriterCommand::Flush(reply_tx)).is_err() {
