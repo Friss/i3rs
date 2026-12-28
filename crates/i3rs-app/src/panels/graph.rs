@@ -450,6 +450,20 @@ enum ManageChannelsAction {
     Remove(ChannelId),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LegendStatsFingerprint {
+    data_ptr: usize,
+    data_len: usize,
+    freq_bits: u64,
+    sample_start: usize,
+    sample_end: usize,
+}
+
+struct LegendStatsCacheEntry {
+    fingerprint: LegendStatsFingerprint,
+    stats: crate::state::ChannelStats,
+}
+
 /// A single graph panel with its own set of plotted channels.
 pub struct GraphPanel {
     visible_markers: Vec<(f64, String, egui::Color32)>,
@@ -481,6 +495,7 @@ pub struct GraphPanel {
     needs_zoom_reset: bool,
     render_cache: HashMap<ChannelId, GraphRenderCacheEntry>,
     lap_render_cache: HashMap<LapRenderCacheKey, LapRenderCacheEntry>,
+    legend_stats_cache: HashMap<ChannelId, LegendStatsCacheEntry>,
 }
 
 impl GraphPanel {
@@ -533,6 +548,7 @@ impl GraphPanel {
             needs_zoom_reset: false,
             render_cache: HashMap::new(),
             lap_render_cache: HashMap::new(),
+            legend_stats_cache: HashMap::new(),
         }
     }
 
@@ -553,6 +569,7 @@ impl GraphPanel {
         self.needs_zoom_reset = false;
         self.render_cache.clear();
         self.lap_render_cache.clear();
+        self.legend_stats_cache.clear();
     }
 
     pub fn add_channel(&mut self, channel_id: ChannelId, shared: &SharedState) {
@@ -582,6 +599,7 @@ impl GraphPanel {
         self.plotted_channels
             .retain(|pc| pc.channel_id != channel_id);
         self.render_cache.remove(&channel_id);
+        self.legend_stats_cache.remove(&channel_id);
         self.lap_render_cache.retain(|key, _| {
             !matches!(
                 key,
@@ -661,9 +679,11 @@ impl GraphPanel {
             ld_file: ld_file.clone(),
             laps,
             distance_axis_cache: derive_distance_axis_cache_for_ld(&ld_file).map(|cache| {
+                let monotonic = is_monotonic_non_decreasing(&cache.data);
                 DistanceAxisCache {
                     data: Arc::from(cache.data),
                     freq: cache.freq,
+                    monotonic,
                 }
             }),
             channel_cache: HashMap::new(),
@@ -864,16 +884,30 @@ impl GraphPanel {
         self.retain_valid_overlay_state(shared);
         self.show_toolbar(ui, shared);
         for session in &mut self.overlay_sessions {
-            if let Some(analysis) = shared
-                .recording_analyses
-                .get(session.ld_file.recording_id())
-            {
+            if let Some(analysis) = shared.analysis_for_ld(&session.ld_file) {
                 session.laps = analysis.laps();
             }
             if self.x_axis_mode == GraphXAxis::Distance || self.view.show_time_variance {
-                session.distance_axis_cache =
-                    resolve_recording_channel(session, shared, "MoTeC::Corr Dist", "m")
-                        .map(|(data, freq)| DistanceAxisCache { data, freq });
+                session.distance_axis_cache = resolve_recording_channel(
+                    session,
+                    shared,
+                    "MoTeC::Corr Dist",
+                    "m",
+                )
+                .map(|(data, freq)| {
+                    let monotonic = session
+                        .distance_axis_cache
+                        .as_ref()
+                        .filter(|prev| {
+                            Arc::ptr_eq(&prev.data, &data) && prev.freq.to_bits() == freq.to_bits()
+                        })
+                        .map_or_else(|| is_monotonic_non_decreasing(&data), |prev| prev.monotonic);
+                    DistanceAxisCache {
+                        data,
+                        freq,
+                        monotonic,
+                    }
+                });
             }
         }
         if self.view.show_time_variance {
@@ -982,6 +1016,7 @@ impl GraphPanel {
                         ActiveGraphXAxis::Distance {
                             data: s.distance_axis_cache.as_ref()?.data.clone(),
                             freq: s.distance_axis_cache.as_ref()?.freq,
+                            monotonic: s.distance_axis_cache.as_ref()?.monotonic,
                         },
                         s.ld_file.duration_secs(),
                     ))
@@ -1116,7 +1151,7 @@ impl GraphPanel {
                 )
                 .clicked()
             {
-                self.load_external_overlay();
+                self.load_external_overlay(shared);
                 self.lap_render_cache.clear();
                 self.needs_zoom_reset = true;
             }
@@ -1552,10 +1587,15 @@ impl GraphPanel {
             });
     }
 
-    fn load_external_overlay(&mut self) {
+    fn load_external_overlay(&mut self, shared: &mut SharedState) {
         if let Some(path) = crate::platform::pick_overlay_file()
             && let Some(session_idx) = self.load_external_overlay_path(path)
         {
+            if let Some(session) = self.overlay_sessions.get_mut(session_idx)
+                && let Some(analysis) = shared.analysis_for_ld(&session.ld_file)
+            {
+                session.laps = analysis.laps();
+            }
             let default_lap_idx = self
                 .overlay_sessions
                 .get(session_idx)
@@ -1731,17 +1771,13 @@ impl GraphPanel {
             &channel_meta,
             shared.cursor_time,
             Some(visible_time_range),
+            &mut self.legend_stats_cache,
         );
 
         if needs_zoom_reset {
             shared.zoom_range = Some((0.0, data_duration));
         } else if !zoom_from_timeline {
-            shared.zoom_range = Some(Self::time_range_from_plot_bounds(
-                x_axis,
-                bounds.min()[0],
-                bounds.max()[0],
-                data_duration,
-            ));
+            shared.zoom_range = Some(visible_time_range);
         }
 
         if shared.dragging_channel.is_some()
@@ -1919,6 +1955,7 @@ impl GraphPanel {
                             x_pair.1,
                             data_duration,
                         )),
+                        &mut self.legend_stats_cache,
                     );
 
                     responses.push((group.clone(), resp.response));
@@ -2159,6 +2196,7 @@ impl GraphPanel {
             &channel_meta,
             shared.cursor_time,
             Some(visible_time_range),
+            &mut self.legend_stats_cache,
         );
 
         if needs_zoom_reset {
@@ -2368,6 +2406,7 @@ impl GraphPanel {
                     group,
                     cursor_time,
                     Some(viewport.time_range_from_plot_bounds(pair.0, pair.1)),
+                    &mut self.legend_stats_cache,
                 );
                 responses.push((group.clone(), resp.response));
 
@@ -2512,7 +2551,7 @@ impl GraphPanel {
 
         let axis_fingerprint = match x_axis {
             ActiveGraphXAxis::Time => GraphAxisFingerprint::Time,
-            ActiveGraphXAxis::Distance { data, freq } => GraphAxisFingerprint::Distance {
+            ActiveGraphXAxis::Distance { data, freq, .. } => GraphAxisFingerprint::Distance {
                 data_ptr: data.as_ptr() as usize,
                 data_len: data.len(),
                 freq: *freq,
@@ -2592,6 +2631,7 @@ impl GraphPanel {
         channel_meta: &[ChannelDisplayMeta],
         cursor_time: Option<f64>,
         visible_time_range: Option<(f64, f64)>,
+        stats_cache: &mut HashMap<ChannelId, LegendStatsCacheEntry>,
     ) {
         let line_height = 15.0;
         let pad = 4.0;
@@ -2606,11 +2646,13 @@ impl GraphPanel {
                     cursor_time,
                     visible_time_range,
                     y,
+                    stats_cache,
                 );
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_group_legend(
         ui: &egui::Ui,
         plot_rect: egui::Rect,
@@ -2619,6 +2661,7 @@ impl GraphPanel {
         group: &[usize],
         cursor_time: Option<f64>,
         visible_time_range: Option<(f64, f64)>,
+        stats_cache: &mut HashMap<ChannelId, LegendStatsCacheEntry>,
     ) {
         let line_height = 15.0;
         let pad = 4.0;
@@ -2633,11 +2676,13 @@ impl GraphPanel {
                     cursor_time,
                     visible_time_range,
                     y,
+                    stats_cache,
                 );
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_legend_entry(
         ui: &egui::Ui,
         plot_rect: egui::Rect,
@@ -2646,6 +2691,7 @@ impl GraphPanel {
         cursor_time: Option<f64>,
         visible_time_range: Option<(f64, f64)>,
         y: f32,
+        stats_cache: &mut HashMap<ChannelId, LegendStatsCacheEntry>,
     ) {
         let (ref name, ref unit, freq, dec_places, ref enum_labels) = *meta;
         let painter = ui.painter();
@@ -2668,10 +2714,8 @@ impl GraphPanel {
         } else {
             format!("{} [{}]", name, unit)
         };
-        let label_width = painter
-            .layout_no_wrap(label.clone(), font.clone(), pc.color)
-            .size()
-            .x;
+        let label_galley = painter.layout_no_wrap(label, font.clone(), pc.color);
+        let label_width = label_galley.size().x;
         let mut left_cluster_right = name_x + label_width;
 
         let dec = dec_places.max(0) as usize;
@@ -2680,7 +2724,7 @@ impl GraphPanel {
                 .unwrap_or_else(|| format!("{:.prec$}", v, prec = dec))
         };
 
-        let cursor_text = cursor_time.map(|t| {
+        let cursor_galley = cursor_time.map(|t| {
             let raw_val = crate::panels::cursor_readout::value_at_time(
                 &pc.data,
                 freq,
@@ -2688,38 +2732,35 @@ impl GraphPanel {
                 uses_discrete_values(name, enum_labels),
             );
             let val = transformed_value_for_display(pc, name, enum_labels, raw_val);
-            fmt(val)
+            let galley = painter.layout_no_wrap(fmt(val), font.clone(), pc.color);
+            left_cluster_right += 16.0 + galley.size().x;
+            galley
         });
-        if let Some(cursor_text) = &cursor_text {
-            let width = painter
-                .layout_no_wrap(cursor_text.clone(), font.clone(), pc.color)
-                .size()
-                .x;
-            left_cluster_right += 16.0 + width;
-        }
 
-        let visible_stats =
-            Self::display_stats_for_time_range(pc, name, enum_labels, freq, visible_time_range);
-        let right_cluster_rect = visible_stats.as_ref().map(|stats| {
+        let visible_stats = Self::display_stats_for_time_range(
+            pc,
+            name,
+            enum_labels,
+            freq,
+            visible_time_range,
+            stats_cache,
+        );
+        let right_galleys = visible_stats.as_ref().map(|stats| {
+            let avg_galley = painter.layout_no_wrap(fmt(stats.avg), font.clone(), avg_color);
+            let max_galley = painter.layout_no_wrap(fmt(stats.max), font.clone(), max_color);
+            let min_galley = painter.layout_no_wrap(fmt(stats.min), font.clone(), min_color);
             let icon_size = 7.0;
             let spacing = 6.0;
-            let avg_width = painter
-                .layout_no_wrap(fmt(stats.avg), font.clone(), avg_color)
-                .size()
-                .x;
-            let max_width = painter
-                .layout_no_wrap(fmt(stats.max), font.clone(), max_color)
-                .size()
-                .x;
-            let min_width = painter
-                .layout_no_wrap(fmt(stats.min), font.clone(), min_color)
-                .size()
-                .x;
-            let total_width = avg_width + max_width + min_width + 3.0 * icon_size + 9.0 * spacing;
-            egui::Rect::from_min_max(
+            let total_width = avg_galley.size().x
+                + max_galley.size().x
+                + min_galley.size().x
+                + 3.0 * icon_size
+                + 9.0 * spacing;
+            let rect = egui::Rect::from_min_max(
                 egui::pos2(plot_rect.right() - pad - total_width - pad, y - 2.0),
                 egui::pos2(plot_rect.right() - 2.0, y + 15.0),
-            )
+            );
+            (avg_galley, max_galley, min_galley, rect)
         });
 
         let left_cluster_rect = egui::Rect::from_min_max(
@@ -2731,70 +2772,52 @@ impl GraphPanel {
             4.0,
             egui::Color32::from_rgba_premultiplied(10, 10, 14, 150),
         );
-        if let Some(rect) = right_cluster_rect {
+        if let Some((_, _, _, rect)) = &right_galleys {
             painter.rect_filled(
-                rect,
+                *rect,
                 4.0,
                 egui::Color32::from_rgba_premultiplied(10, 10, 14, 150),
             );
         }
 
-        let label_rect = painter.text(
-            egui::pos2(name_x, y),
-            egui::Align2::LEFT_TOP,
-            &label,
-            font.clone(),
-            pc.color,
-        );
+        painter.galley(egui::pos2(name_x, y), label_galley, pc.color);
 
-        if let Some(cursor_text) = cursor_text {
-            painter.text(
-                egui::pos2(label_rect.right() + 16.0, y),
-                egui::Align2::LEFT_TOP,
-                cursor_text,
-                font.clone(),
+        if let Some(cursor_galley) = cursor_galley {
+            painter.galley(
+                egui::pos2(name_x + label_width + 16.0, y),
+                cursor_galley,
                 pc.color,
             );
         }
 
         // Right side: colored min/max/avg stats (i2 style)
-        if let Some(stats) = visible_stats {
+        if let Some((avg_galley, max_galley, min_galley, _)) = right_galleys {
             let icon_size = 7.0;
             let spacing = 6.0;
             let mut x = plot_rect.right() - pad;
             let icon_y = y + 3.0;
 
-            // Helper: draw a stat value with a colored square icon, positioned right-to-left
-            let draw_stat = |x: &mut f32, value: f64, color: egui::Color32| {
-                let text = fmt(value);
-                let rect = painter.text(
-                    egui::pos2(*x, y),
-                    egui::Align2::RIGHT_TOP,
-                    &text,
-                    font.clone(),
-                    color,
-                );
-                *x = rect.left() - spacing;
-                let icon = egui::Rect::from_min_size(
-                    egui::pos2(*x - icon_size, icon_y),
-                    egui::vec2(icon_size, icon_size),
-                );
-                painter.rect_filled(icon, 1.0, color);
-                *x = icon.left() - spacing * 2.0;
-            };
+            let draw_stat =
+                |x: &mut f32, galley: std::sync::Arc<egui::Galley>, color: egui::Color32| {
+                    let width = galley.size().x;
+                    let left = *x - width;
+                    painter.galley(egui::pos2(left, y), galley, color);
+                    *x = left - spacing;
+                    let icon = egui::Rect::from_min_size(
+                        egui::pos2(*x - icon_size, icon_y),
+                        egui::vec2(icon_size, icon_size),
+                    );
+                    painter.rect_filled(icon, 1.0, color);
+                    *x = icon.left() - spacing * 2.0;
+                };
 
-            draw_stat(&mut x, stats.avg, avg_color);
+            draw_stat(&mut x, avg_galley, avg_color);
 
             // Max uses a triangle icon instead of a square
-            let max_text = fmt(stats.max);
-            let max_rect = painter.text(
-                egui::pos2(x, y),
-                egui::Align2::RIGHT_TOP,
-                &max_text,
-                font.clone(),
-                max_color,
-            );
-            x = max_rect.left() - spacing;
+            let max_width = max_galley.size().x;
+            let max_left = x - max_width;
+            painter.galley(egui::pos2(max_left, y), max_galley, max_color);
+            x = max_left - spacing;
             let tri_cx = x - icon_size / 2.0;
             painter.add(egui::Shape::convex_polygon(
                 vec![
@@ -2807,7 +2830,7 @@ impl GraphPanel {
             ));
             x = tri_cx - icon_size / 2.0 - spacing * 2.0;
 
-            draw_stat(&mut x, stats.min, min_color);
+            draw_stat(&mut x, min_galley, min_color);
         }
     }
 
@@ -2817,10 +2840,33 @@ impl GraphPanel {
         enum_labels: &HashMap<i64, String>,
         freq: f64,
         visible_time_range: Option<(f64, f64)>,
+        stats_cache: &mut HashMap<ChannelId, LegendStatsCacheEntry>,
     ) -> Option<DisplayStats> {
-        let stats = visible_time_range
-            .and_then(|range| Self::channel_stats_in_time_range(&pc.data, freq, range))
-            .unwrap_or_else(|| compute_channel_stats(&pc.data));
+        let (sample_start, sample_end) = visible_time_range
+            .and_then(|range| Self::sample_bounds_for_time_range(pc.data.len(), freq, range))
+            .unwrap_or((0, pc.data.len()));
+        let fingerprint = LegendStatsFingerprint {
+            data_ptr: pc.data.as_ptr() as usize,
+            data_len: pc.data.len(),
+            freq_bits: freq.to_bits(),
+            sample_start,
+            sample_end,
+        };
+        let stats = if let Some(entry) = stats_cache.get(&pc.channel_id)
+            && entry.fingerprint == fingerprint
+        {
+            entry.stats
+        } else {
+            let computed = compute_channel_stats(&pc.data[sample_start..sample_end]);
+            stats_cache.insert(
+                pc.channel_id,
+                LegendStatsCacheEntry {
+                    fingerprint,
+                    stats: computed,
+                },
+            );
+            computed
+        };
         if !stats.min.is_finite() && !stats.max.is_finite() && !stats.avg.is_finite() {
             return None;
         }
@@ -2834,12 +2880,12 @@ impl GraphPanel {
         Some(DisplayStats { min, max, avg })
     }
 
-    fn channel_stats_in_time_range(
-        data: &[f64],
+    fn sample_bounds_for_time_range(
+        len: usize,
         freq: f64,
         visible_time_range: (f64, f64),
-    ) -> Option<crate::state::ChannelStats> {
-        if data.is_empty() || freq == 0.0 {
+    ) -> Option<(usize, usize)> {
+        if len == 0 || freq == 0.0 {
             return None;
         }
         let (time_min, time_max) = if visible_time_range.0 <= visible_time_range.1 {
@@ -2847,9 +2893,9 @@ impl GraphPanel {
         } else {
             (visible_time_range.1, visible_time_range.0)
         };
-        let start = ((time_min.max(0.0) * freq).floor() as usize).min(data.len());
-        let end = ((time_max.max(0.0) * freq).ceil() as usize + 1).min(data.len());
-        (start < end).then(|| compute_channel_stats(&data[start..end]))
+        let start = ((time_min.max(0.0) * freq).floor() as usize).min(len);
+        let end = ((time_max.max(0.0) * freq).ceil() as usize + 1).min(len);
+        (start < end).then_some((start, end))
     }
 
     fn ensure_tile_heights(&mut self, tile_count: usize, available_height: f32) {
@@ -4116,7 +4162,7 @@ impl GraphPanel {
             .collect();
         math_entries.sort_by_key(|(_, label)| label.to_lowercase());
         entries.extend(math_entries);
-        for candidate in shared.channel_catalog().into_iter().filter(|c| {
+        for candidate in shared.cached_channel_catalog().iter().filter(|c| {
             matches!(
                 c.key,
                 i3rs_core::ChannelKey::Constant(_) | i3rs_core::ChannelKey::Generated(_)
@@ -4154,6 +4200,7 @@ impl GraphPanel {
                 ActiveGraphXAxis::Distance {
                     data: cache.data,
                     freq: cache.freq,
+                    monotonic: cache.monotonic,
                 },
                 None,
             );
@@ -4166,6 +4213,7 @@ impl GraphPanel {
                 ActiveGraphXAxis::Distance {
                     data: cache.data,
                     freq: cache.freq,
+                    monotonic: cache.monotonic,
                 },
                 None,
             );
@@ -4337,6 +4385,7 @@ impl GraphPanel {
                                 axis: ActiveGraphXAxis::Distance {
                                     data: Arc::clone(&cache.data),
                                     freq: cache.freq,
+                                    monotonic: cache.monotonic,
                                 },
                                 session_duration: session.ld_file.duration_secs(),
                             })
@@ -4435,10 +4484,24 @@ struct PreparedLapOverlay {
 #[derive(Clone)]
 enum ActiveGraphXAxis {
     Time,
-    Distance { data: Arc<[f64]>, freq: f64 },
+    Distance {
+        data: Arc<[f64]>,
+        freq: f64,
+        monotonic: bool,
+    },
 }
 
 impl ActiveGraphXAxis {
+    #[cfg(test)]
+    fn distance(data: Arc<[f64]>, freq: f64) -> Self {
+        let monotonic = is_monotonic_non_decreasing(&data);
+        Self::Distance {
+            data,
+            freq,
+            monotonic,
+        }
+    }
+
     fn label(&self) -> &'static str {
         match self {
             Self::Time => "Time (s)",
@@ -4449,7 +4512,7 @@ impl ActiveGraphXAxis {
     fn axis_value_at_time(&self, time: f64) -> f64 {
         match self {
             Self::Time => time,
-            Self::Distance { data, freq } => super::utils::interp_at_time(data, *freq, time)
+            Self::Distance { data, freq, .. } => super::utils::interp_at_time(data, *freq, time)
                 .unwrap_or_else(|| data.last().copied().unwrap_or(0.0)),
         }
     }
@@ -4470,7 +4533,17 @@ impl ActiveGraphXAxis {
     fn time_from_axis_value(&self, axis_value: f64, duration: f64) -> Option<f64> {
         match self {
             Self::Time => Some(axis_value.clamp(0.0, duration)),
-            Self::Distance { data, freq } => time_from_monotonic_axis(data, *freq, axis_value),
+            Self::Distance {
+                data,
+                freq,
+                monotonic,
+            } => {
+                if !*monotonic || *freq == 0.0 || data.is_empty() {
+                    None
+                } else {
+                    time_from_valid_axis(data, *freq, axis_value)
+                }
+            }
         }
     }
 }
@@ -4548,7 +4621,7 @@ impl OverlayViewport {
 fn graph_axis_fingerprint(x_axis: &ActiveGraphXAxis) -> GraphAxisFingerprint {
     match x_axis {
         ActiveGraphXAxis::Time => GraphAxisFingerprint::Time,
-        ActiveGraphXAxis::Distance { data, freq } => GraphAxisFingerprint::Distance {
+        ActiveGraphXAxis::Distance { data, freq, .. } => GraphAxisFingerprint::Distance {
             data_ptr: data.as_ptr() as usize,
             data_len: data.len(),
             freq: *freq,
@@ -4680,10 +4753,15 @@ fn time_variance_curve(
     duration: f64,
     overlay: &LapOverlay,
 ) -> Vec<[f64; 2]> {
-    let ActiveGraphXAxis::Distance { data, freq } = overlay_axis else {
+    let ActiveGraphXAxis::Distance {
+        data,
+        freq,
+        monotonic,
+    } = overlay_axis
+    else {
         return Vec::new();
     };
-    if *freq == 0.0 || !is_monotonic_non_decreasing(data) {
+    if *freq == 0.0 || !*monotonic || data.is_empty() {
         return Vec::new();
     }
     let origin = lap_axis_origin(overlay_axis, lap);
@@ -4852,6 +4930,7 @@ fn derive_distance_axis_cache(shared: &SharedState) -> (Option<DistanceAxisCache
                         settings.stretch_tolerance,
                     );
                     cache.data = Arc::from(samples);
+                    cache.monotonic = is_monotonic_non_decreasing(&cache.data);
                 }
                 return (Some(cache), false);
             }
@@ -4860,10 +4939,12 @@ fn derive_distance_axis_cache(shared: &SharedState) -> (Option<DistanceAxisCache
             }
         }
         if let Some((data, freq)) = &shared.correction_distance {
+            let monotonic = is_monotonic_non_decreasing(data);
             return (
                 Some(DistanceAxisCache {
                     data: Arc::clone(data),
                     freq: *freq,
+                    monotonic,
                 }),
                 false,
             );
@@ -4886,9 +4967,11 @@ fn derive_distance_axis_cache(shared: &SharedState) -> (Option<DistanceAxisCache
 
     (
         integrate_speed_series(&speed_series.0, speed_series.1, &speed_series.2).map(|data| {
+            let monotonic = is_monotonic_non_decreasing(&data);
             DistanceAxisCache {
                 data: Arc::from(data),
                 freq: speed_series.1,
+                monotonic,
             }
         }),
         waiting_on_distance || waiting_on_speed,
@@ -4927,6 +5010,7 @@ fn find_distance_channel(shared: &SharedState) -> (Option<DistanceAxisCache>, bo
                 Some(DistanceAxisCache {
                     data: scaled_samples(data, scale),
                     freq: mc.freq,
+                    monotonic: true,
                 }),
                 false,
             );
@@ -4949,6 +5033,7 @@ fn find_distance_channel(shared: &SharedState) -> (Option<DistanceAxisCache>, bo
                         Some(DistanceAxisCache {
                             data: scaled_samples(&decoded.data, scale),
                             freq: ch.freq,
+                            monotonic: true,
                         }),
                         false,
                     );
@@ -5059,6 +5144,7 @@ fn normalized_name(name: &str) -> String {
         .join(" ")
 }
 
+#[cfg(test)]
 fn time_from_monotonic_axis(data: &[f64], freq: f64, axis_value: f64) -> Option<f64> {
     if freq == 0.0 || data.is_empty() || !is_monotonic_non_decreasing(data) {
         return None;
@@ -5316,10 +5402,7 @@ mod tests {
             &[0.0, 10.0, 20.0, 30.0],
             1.0,
             SampleRange { start: 0, end: 4 },
-            &ActiveGraphXAxis::Distance {
-                data: Arc::from(vec![0.0, 100.0, 200.0, 300.0]),
-                freq: 1.0,
-            },
+            &ActiveGraphXAxis::distance(Arc::from(vec![0.0, 100.0, 200.0, 300.0]), 1.0),
             PlotXRange {
                 min: 110.0,
                 max: 190.0,
@@ -5335,10 +5418,7 @@ mod tests {
             &[0.0, 10.0, 20.0, 30.0, 40.0],
             1.0,
             SampleRange { start: 0, end: 5 },
-            &ActiveGraphXAxis::Distance {
-                data: Arc::from(vec![0.0, 100.0, 100.0, 100.0, 200.0]),
-                freq: 1.0,
-            },
+            &ActiveGraphXAxis::distance(Arc::from(vec![0.0, 100.0, 100.0, 100.0, 200.0]), 1.0),
             PlotXRange {
                 min: 100.0,
                 max: 100.0,
@@ -5361,42 +5441,61 @@ mod tests {
         let mut data = vec![0.0; 20_000];
         data[10_001] = 100.0;
         data[10_002] = f64::NAN;
-        let channel = sample_channel(Arc::from(data));
-        let mut channel = channel;
+        let mut channel = sample_channel(Arc::from(data));
         channel.display_scale = 1.8;
         channel.display_offset = 32.0;
-        let mut cache = std::collections::HashMap::new();
         let ctx = egui::Context::default();
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            egui::CentralPanel::default().show(ui, |ui| {
-                egui_plot::Plot::new("dense regression")
-                    .default_x_bounds(0.0, 200.0)
-                    .show(ui, |plot_ui| {
-                        plot_ui.set_plot_bounds_x(0.0..=200.0);
-                        GraphPanel::draw_channels(
-                            plot_ui,
-                            &[&channel],
-                            &std::collections::HashMap::from([(channel.channel_id, 100.0)]),
-                            &ActiveGraphXAxis::Time,
-                            false,
-                            &mut cache,
-                        );
+        for full_resolution in [false, true] {
+            let mut cache = std::collections::HashMap::new();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(600.0, 300.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        egui_plot::Plot::new("dense regression")
+                            .default_x_bounds(0.0, 200.0)
+                            .show(ui, |plot_ui| {
+                                plot_ui.set_plot_bounds_x(0.0..=200.0);
+                                GraphPanel::draw_channels(
+                                    plot_ui,
+                                    &[&channel],
+                                    &std::collections::HashMap::from([(channel.channel_id, 100.0)]),
+                                    &ActiveGraphXAxis::Time,
+                                    full_resolution,
+                                    &mut cache,
+                                );
+                            });
                     });
-            });
-        });
-        // Headless test: there is no GPU texture manager to consume these updates.
-        output.textures_delta.clear();
-        let points = &cache[&channel.channel_id].plot_points;
-        assert_eq!(points.len(), 20_000);
-        assert_eq!((points[10_001].x, points[10_001].y), (100.01, 212.0));
-        assert!(points[10_002].y.is_nan());
-        assert_eq!(points[10_003].y, 32.0);
+                },
+            );
+            // Headless test: there is no GPU texture manager to consume these updates.
+            output.textures_delta.clear();
+            let points = &cache[&channel.channel_id].plot_points;
+            if full_resolution {
+                assert_eq!(points.len(), 20_000);
+                assert_eq!((points[10_001].x, points[10_001].y), (100.01, 212.0));
+                assert!(points[10_002].y.is_nan());
+                assert_eq!(points[10_003].y, 32.0);
+            } else {
+                assert!(points.len() <= 4 * 600);
+                let spike = points
+                    .iter()
+                    .position(|p| p.x == 100.01 && p.y == 212.0)
+                    .expect("spike retained");
+                assert!(points[spike + 1].y.is_nan());
+                assert_eq!(points[spike + 2].y, 32.0);
+            }
+        }
     }
 
     #[test]
     fn dense_lap_overlay_retains_samples_and_both_axis_transforms() {
         let data: Arc<[f64]> = Arc::from(vec![10.0; 20_000]);
-        let mut cache = std::collections::HashMap::new();
         let ctx = egui::Context::default();
         let key = super::LapRenderCacheKey::Reference(ChannelId::Physical(0));
         let lap = Lap {
@@ -5405,40 +5504,57 @@ mod tests {
             start_time: 10.0,
             end_time: 150.0,
         };
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            egui::CentralPanel::default().show(ui, |ui| {
-                egui_plot::Plot::new("overlay regression")
-                    .default_x_bounds(0.0, 300.0)
-                    .show(ui, |plot_ui| {
-                        plot_ui.set_plot_bounds_x(0.0..=300.0);
-                        super::ensure_lap_series_cache(
-                            plot_ui,
-                            &mut cache,
-                            key,
-                            super::LapSeriesRenderParams {
-                                full_resolution: false,
-                                data: &data,
-                                freq: 100.0,
-                                lap: &lap,
-                                axis: &ActiveGraphXAxis::Time,
-                                transform: super::PlotTransform {
-                                    origin_axis: 10.0,
-                                    x_scale: 2.0,
-                                    x_offset: 3.0,
-                                    y_scale: 1.8,
-                                    y_offset: 32.0,
-                                },
-                            },
-                        );
+        for full_resolution in [false, true] {
+            let mut cache = std::collections::HashMap::new();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(600.0, 300.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        egui_plot::Plot::new("overlay regression")
+                            .default_x_bounds(0.0, 300.0)
+                            .show(ui, |plot_ui| {
+                                plot_ui.set_plot_bounds_x(0.0..=300.0);
+                                super::ensure_lap_series_cache(
+                                    plot_ui,
+                                    &mut cache,
+                                    key,
+                                    super::LapSeriesRenderParams {
+                                        full_resolution,
+                                        data: &data,
+                                        freq: 100.0,
+                                        lap: &lap,
+                                        axis: &ActiveGraphXAxis::Time,
+                                        transform: super::PlotTransform {
+                                            origin_axis: 10.0,
+                                            x_scale: 2.0,
+                                            x_offset: 3.0,
+                                            y_scale: 1.8,
+                                            y_offset: 32.0,
+                                        },
+                                    },
+                                );
+                            });
                     });
-            });
-        });
-        output.textures_delta.clear();
-        let points = &cache[&key].plot_points;
-        assert_eq!(points.len(), 14_001);
-        assert_eq!((points[0].x, points[0].y), (3.0, 50.0));
-        assert!((points[1].x - 3.02).abs() < 1e-10);
-        assert_eq!(points.last().unwrap().x, 283.0);
+                },
+            );
+            output.textures_delta.clear();
+            let points = &cache[&key].plot_points;
+            if full_resolution {
+                assert_eq!(points.len(), 14_001);
+                assert!((points[1].x - 3.02).abs() < 1e-10);
+            } else {
+                assert!(points.len() <= 4 * 600);
+            }
+            assert_eq!((points[0].x, points[0].y), (3.0, 50.0));
+            assert_eq!(points.last().unwrap().x, 283.0);
+            assert!(points.iter().all(|p| p.y == 50.0));
+        }
     }
 
     #[test]
@@ -5649,6 +5765,70 @@ mod tests {
         let distance = vec![0.0, 10.0, 5.0, 15.0];
         assert!(!is_monotonic_non_decreasing(&distance));
         assert!(time_from_monotonic_axis(&distance, 1.0, 7.0).is_none());
+        let non_mono = ActiveGraphXAxis::distance(Arc::from(distance), 1.0);
+        assert!(non_mono.time_from_axis_value(7.0, 4.0).is_none());
+        let mono = ActiveGraphXAxis::distance(Arc::from(vec![0.0, 10.0, 20.0, 30.0]), 2.0);
+        assert_eq!(
+            mono.time_from_axis_value(15.0, 2.0),
+            time_from_monotonic_axis(&[0.0, 10.0, 20.0, 30.0], 2.0, 15.0)
+        );
+    }
+
+    #[test]
+    fn legend_stats_cache_reuses_entries_and_invalidates_on_range_or_data_change() {
+        let mut cache = std::collections::HashMap::new();
+        let labels = std::collections::HashMap::new();
+        let pc = sample_channel(Arc::from(vec![1.0, 3.0, 5.0, 9.0]));
+        let s1 = GraphPanel::display_stats_for_time_range(
+            &pc,
+            "Speed",
+            &labels,
+            1.0,
+            Some((0.0, 2.0)),
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!((s1.min, s1.max, s1.avg), (1.0, 5.0, 3.0));
+        let fp1 = cache[&pc.channel_id].fingerprint;
+
+        // Same inputs keep the exact cached fingerprint and stats.
+        let s2 = GraphPanel::display_stats_for_time_range(
+            &pc,
+            "Speed",
+            &labels,
+            1.0,
+            Some((0.0, 2.0)),
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!((s2.min, s2.max, s2.avg), (1.0, 5.0, 3.0));
+        assert_eq!(cache[&pc.channel_id].fingerprint, fp1);
+
+        // Changing visible range refreshes stats.
+        let s3 = GraphPanel::display_stats_for_time_range(
+            &pc,
+            "Speed",
+            &labels,
+            1.0,
+            Some((1.0, 3.0)),
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!((s3.min, s3.max, s3.avg), (3.0, 9.0, 17.0 / 3.0));
+        assert_ne!(cache[&pc.channel_id].fingerprint, fp1);
+
+        // Changing backing buffer refreshes stats even with identical range/length.
+        let pc2 = sample_channel(Arc::from(vec![10.0, 20.0, 30.0, 40.0]));
+        let s4 = GraphPanel::display_stats_for_time_range(
+            &pc2,
+            "Speed",
+            &labels,
+            1.0,
+            Some((1.0, 3.0)),
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!((s4.min, s4.max, s4.avg), (20.0, 40.0, 30.0));
     }
 
     #[test]
@@ -5659,10 +5839,10 @@ mod tests {
             start_time: 5.0,
             end_time: 8.0,
         };
-        let axis = ActiveGraphXAxis::Distance {
-            data: Arc::from(vec![0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0]),
-            freq: 1.0,
-        };
+        let axis = ActiveGraphXAxis::distance(
+            Arc::from(vec![0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0]),
+            1.0,
+        );
 
         assert!((overlay_axis_offset(&axis, &lap, 8.0, 1.0) - 10.0).abs() < 1e-6);
         assert!((overlay_axis_offset(&axis, &lap, 8.0, -1.0) + 10.0).abs() < 1e-6);
@@ -5932,14 +6112,14 @@ mod comparison_contract_tests {
     }
     #[test]
     fn variance_matches_distance_alignment_with_offset_and_stretch() {
-        let main_axis = ActiveGraphXAxis::Distance {
-            data: Arc::from((0..=20).map(|i| i as f64 * 10.).collect::<Vec<_>>()),
-            freq: 1.0,
-        };
-        let slow_axis = ActiveGraphXAxis::Distance {
-            data: Arc::from((0..=20).map(|i| i as f64 * 5.).collect::<Vec<_>>()),
-            freq: 1.0,
-        };
+        let main_axis = ActiveGraphXAxis::distance(
+            Arc::from((0..=20).map(|i| i as f64 * 10.).collect::<Vec<_>>()),
+            1.0,
+        );
+        let slow_axis = ActiveGraphXAxis::distance(
+            Arc::from((0..=20).map(|i| i as f64 * 5.).collect::<Vec<_>>()),
+            1.0,
+        );
         let main = lap(0., 10.);
         let slow = lap(0., 20.);
         let mut overlay = LapOverlay {
@@ -6167,10 +6347,7 @@ mod live_variance_tests {
             i3rs_core::corrections::build_corrected_recording(&ld, &Default::default(), &laps)
                 .unwrap();
         let (data, freq) = corrected.distance.unwrap();
-        let axis = ActiveGraphXAxis::Distance {
-            data: Arc::from(data),
-            freq,
-        };
+        let axis = ActiveGraphXAxis::distance(Arc::from(data), freq);
         let overlay = LapOverlay {
             alignment_valid: true,
             gps_align: false,

@@ -41,6 +41,7 @@ pub struct TrackMapPanel {
     /// Fingerprint for track/color cache invalidation.
     cache_fingerprint: Option<(usize, Option<usize>)>,
     track_line_cache: Option<CachedTrackLine>,
+    viewport_line_cache: Option<CachedViewportTrackLines>,
     cursor_marker_cache: Option<CachedTrackMarker>,
     sector_marker_cache: Option<CachedSectorMarkers>,
     annotation_cache: Option<CachedAnnotations>,
@@ -74,14 +75,35 @@ struct TrackLineFingerprint {
 
 struct CachedTrackLine {
     fingerprint: TrackLineFingerprint,
+    bounds: Option<([f64; 2], [f64; 2])>,
     solid_segments: Vec<Vec<PlotPoint>>,
-    colored_segments: Vec<CachedColoredTrackSegment>,
+    colored_segments: Vec<CachedColoredTrackRun>,
+    total_solid_points: usize,
+    total_colored_points: usize,
 }
 
-struct CachedColoredTrackSegment {
+struct CachedColoredTrackRun {
     color: egui::Color32,
-    points: [PlotPoint; 2],
+    points: Vec<PlotPoint>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ViewportTrackFingerprint {
+    line: TrackLineFingerprint,
+    bounds_bits: [u64; 4],
+    width_px: usize,
+    height_px: usize,
+}
+
+struct CachedViewportTrackLines {
+    fingerprint: ViewportTrackFingerprint,
+    solid_segments: Vec<Vec<PlotPoint>>,
+    colored_segments: Vec<CachedColoredTrackRun>,
+}
+
+const TRACK_VIEWPORT_RUN_THRESHOLD: usize = 256;
+const TRACK_VIEWPORT_POINT_THRESHOLD: usize = 4_000;
+const TRACK_MAX_GRID_DIM: usize = 1_024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct TrackMarkerFingerprint {
@@ -135,6 +157,7 @@ impl TrackMapPanel {
             cached_sector_times: None,
             cache_fingerprint: None,
             track_line_cache: None,
+            viewport_line_cache: None,
             cursor_marker_cache: None,
             sector_marker_cache: None,
             annotation_cache: None,
@@ -267,17 +290,37 @@ impl TrackMapPanel {
                 (ui.available_height() - if sectors.is_empty() { 0.0 } else { 230.0 }).max(180.0),
             );
 
+        let colors = self.cached_colors.clone();
+        let line_fingerprint = TrackLineFingerprint {
+            track_ptr: Arc::as_ptr(&track) as usize,
+            track_len: track.x.len(),
+            colors_ptr: colors.as_deref().map_or(0, |c| c.as_ptr() as usize),
+            colors_len: colors.as_deref().map_or(0, |c| c.len()),
+            sample_range,
+        };
+        let cached_line = self.track_line_cache.get_or_insert_with(|| {
+            CachedTrackLine::build(&track, colors.as_deref(), line_fingerprint)
+        });
+        if cached_line.fingerprint != line_fingerprint {
+            *cached_line = CachedTrackLine::build(&track, colors.as_deref(), line_fingerprint);
+            self.viewport_line_cache = None;
+        }
+        if let Some(([min_x, min_y], [max_x, max_y])) = cached_line.bounds {
+            plot = plot
+                .include_x(min_x)
+                .include_x(max_x)
+                .include_y(min_y)
+                .include_y(max_y);
+        }
         if range_changed {
             plot = plot.reset();
         }
-        let colors = self.cached_colors.clone();
         let response = plot.show(ui, |plot_ui| {
             Self::draw_track_line(
                 plot_ui,
-                &mut self.track_line_cache,
-                &track,
-                colors.as_deref(),
-                sample_range,
+                cached_line,
+                &mut self.viewport_line_cache,
+                range_changed,
             );
 
             Self::draw_sector_markers(plot_ui, &mut self.sector_marker_cache, &track, sectors);
@@ -406,6 +449,7 @@ impl TrackMapPanel {
             self.cached_colors = None;
             self.cached_color_range = None;
             self.track_line_cache = None;
+            self.viewport_line_cache = None;
         }
 
         self.cache_fingerprint = Some(fingerprint);
@@ -436,41 +480,111 @@ impl TrackMapPanel {
         self.cached_color_range = Some((vmin, vmax));
         self.cached_colors = Some(Arc::from(colors));
         self.track_line_cache = None;
+        self.viewport_line_cache = None;
     }
 
     fn draw_track_line<'a>(
         plot_ui: &mut egui_plot::PlotUi<'a>,
-        cache: &'a mut Option<CachedTrackLine>,
-        track: &TrackData,
-        colors: Option<&[[u8; 4]]>,
-        sample_range: (usize, usize),
+        cached: &'a CachedTrackLine,
+        viewport_cache: &'a mut Option<CachedViewportTrackLines>,
+        range_changed: bool,
     ) {
-        let fingerprint = TrackLineFingerprint {
-            track_ptr: track as *const TrackData as usize,
-            track_len: track.x.len(),
-            colors_ptr: colors.map_or(0, |colors| colors.as_ptr() as usize),
-            colors_len: colors.map_or(0, |colors| colors.len()),
-            sample_range,
+        let frame = plot_ui.transform().frame();
+        let width_px = frame.width().max(1.0).ceil() as usize;
+        let height_px = frame.height().max(1.0).ceil() as usize;
+        let plot_bounds = plot_ui.plot_bounds();
+        let effective_bounds =
+            if range_changed && let Some(([min_x, min_y], [max_x, max_y])) = cached.bounds {
+                ([min_x, min_y], [max_x, max_y])
+            } else {
+                (
+                    [plot_bounds.min()[0], plot_bounds.min()[1]],
+                    [plot_bounds.max()[0], plot_bounds.max()[1]],
+                )
+            };
+
+        let is_colored = !cached.colored_segments.is_empty();
+        let needs_viewport_reduction = if is_colored {
+            cached.colored_segments.len() > TRACK_VIEWPORT_RUN_THRESHOLD
+                || cached.total_colored_points > TRACK_VIEWPORT_POINT_THRESHOLD
+        } else {
+            cached.total_solid_points > TRACK_VIEWPORT_POINT_THRESHOLD
         };
 
-        let cached =
-            cache.get_or_insert_with(|| CachedTrackLine::build(track, colors, fingerprint));
-        if cached.fingerprint != fingerprint {
-            *cached = CachedTrackLine::build(track, colors, fingerprint);
+        if !needs_viewport_reduction {
+            if !is_colored {
+                for segment in &cached.solid_segments {
+                    let line = Line::new("Track", PlotPoints::Borrowed(segment.as_slice()))
+                        .width(2.5_f32)
+                        .color(egui::Color32::from_rgb(50, 255, 200));
+                    plot_ui.line(line);
+                }
+            } else {
+                for run in &cached.colored_segments {
+                    let line = Line::new("", PlotPoints::Borrowed(run.points.as_slice()))
+                        .width(3.0_f32)
+                        .color(run.color);
+                    plot_ui.line(line);
+                }
+            }
+            return;
         }
 
-        if cached.colored_segments.is_empty() {
-            for segment in &cached.solid_segments {
+        let vp_fp = ViewportTrackFingerprint {
+            line: cached.fingerprint,
+            bounds_bits: [
+                effective_bounds.0[0].to_bits(),
+                effective_bounds.0[1].to_bits(),
+                effective_bounds.1[0].to_bits(),
+                effective_bounds.1[1].to_bits(),
+            ],
+            width_px,
+            height_px,
+        };
+        let needs_rebuild = viewport_cache
+            .as_ref()
+            .is_none_or(|vc| vc.fingerprint != vp_fp);
+        if needs_rebuild {
+            let (solid_segments, colored_segments) = if is_colored {
+                (
+                    Vec::new(),
+                    build_viewport_colored_runs(
+                        &cached.colored_segments,
+                        effective_bounds,
+                        width_px as f32,
+                        height_px as f32,
+                    ),
+                )
+            } else {
+                (
+                    build_viewport_solid_segments(
+                        &cached.solid_segments,
+                        effective_bounds,
+                        width_px as f32,
+                        height_px as f32,
+                    ),
+                    Vec::new(),
+                )
+            };
+            *viewport_cache = Some(CachedViewportTrackLines {
+                fingerprint: vp_fp,
+                solid_segments,
+                colored_segments,
+            });
+        }
+        let vp = viewport_cache.as_ref().unwrap();
+        if !is_colored {
+            for segment in &vp.solid_segments {
                 let line = Line::new("Track", PlotPoints::Borrowed(segment.as_slice()))
                     .width(2.5_f32)
                     .color(egui::Color32::from_rgb(50, 255, 200));
                 plot_ui.line(line);
             }
         } else {
-            for segment in &cached.colored_segments {
-                let line = Line::new("", PlotPoints::Borrowed(segment.points.as_slice()))
+            for run in &vp.colored_segments {
+                let line = Line::new("", PlotPoints::Borrowed(run.points.as_slice()))
                     .width(3.0_f32)
-                    .color(segment.color);
+                    .color(run.color);
                 plot_ui.line(line);
             }
         }
@@ -941,10 +1055,12 @@ impl TrackMapPanel {
         self.cached_color_range = None;
         self.cache_fingerprint = None;
         self.track_line_cache = None;
+        self.viewport_line_cache = None;
     }
 
     fn clear_render_caches(&mut self) {
         self.track_line_cache = None;
+        self.viewport_line_cache = None;
         self.cursor_marker_cache = None;
         self.sector_marker_cache = None;
         self.annotation_cache = None;
@@ -1130,6 +1246,188 @@ impl TrackMapPanel {
     }
 }
 
+/// Quantize an RGBA rainbow color to 64-ish smooth discrete steps (16-level per channel)
+/// so consecutive samples along smooth gradients coalesce into long polylines.
+fn quantize_track_color(rgba: [u8; 4]) -> egui::Color32 {
+    let q = |c: u8| ((u16::from(c) + 8) & !15).min(255) as u8;
+    egui::Color32::from_rgb(q(rgba[0]), q(rgba[1]), q(rgba[2]))
+}
+
+fn same_plot_point(a: PlotPoint, b: PlotPoint) -> bool {
+    a.x == b.x && a.y == b.y
+}
+
+/// Reduce overlapping colored runs to the visible viewport at ~1.5 px resolution.
+/// Walks runs and segments in reverse so later laps win over earlier overlapping laps.
+fn build_viewport_colored_runs(
+    runs: &[CachedColoredTrackRun],
+    ([raw_min_x, raw_min_y], [raw_max_x, raw_max_y]): ([f64; 2], [f64; 2]),
+    width_px: f32,
+    height_px: f32,
+) -> Vec<CachedColoredTrackRun> {
+    let x_span = raw_max_x - raw_min_x;
+    let y_span = raw_max_y - raw_min_y;
+    if !x_span.is_finite() || !y_span.is_finite() || x_span <= 0.0 || y_span <= 0.0 {
+        return runs
+            .iter()
+            .map(|r| CachedColoredTrackRun {
+                color: r.color,
+                points: r.points.clone(),
+            })
+            .collect();
+    }
+    let cell_px = 1.5_f32;
+    let grid_w = ((width_px / cell_px).ceil() as usize).clamp(1, TRACK_MAX_GRID_DIM);
+    let grid_h = ((height_px / cell_px).ceil() as usize).clamp(1, TRACK_MAX_GRID_DIM);
+    let x_margin = x_span * 0.05;
+    let y_margin = y_span * 0.05;
+    let min_x = raw_min_x - x_margin;
+    let max_x = raw_max_x + x_margin;
+    let min_y = raw_min_y - y_margin;
+    let max_y = raw_max_y + y_margin;
+    let inv_x = grid_w as f64 / (max_x - min_x);
+    let inv_y = grid_h as f64 / (max_y - min_y);
+
+    let mut seen = vec![0u64; grid_w.saturating_mul(grid_h).div_ceil(64)];
+    let cell_of = |p: PlotPoint| -> (usize, usize) {
+        let cx = ((p.x - min_x) * inv_x).clamp(0.0, (grid_w - 1) as f64) as usize;
+        let cy = ((p.y - min_y) * inv_y).clamp(0.0, (grid_h - 1) as f64) as usize;
+        (cx, cy)
+    };
+    let is_seen = |seen: &[u64], (cx, cy): (usize, usize)| -> bool {
+        let bit = cy * grid_w + cx;
+        (seen[bit / 64] & (1u64 << (bit % 64))) != 0
+    };
+    let mark = |seen: &mut [u64], (cx, cy): (usize, usize)| {
+        let bit = cy * grid_w + cx;
+        seen[bit / 64] |= 1u64 << (bit % 64);
+    };
+
+    let mut out_rev: Vec<CachedColoredTrackRun> = Vec::new();
+    for run in runs.iter().rev() {
+        for pair in run.points.windows(2).rev() {
+            let p0 = pair[0];
+            let p1 = pair[1];
+            let seg_min_x = p0.x.min(p1.x);
+            let seg_max_x = p0.x.max(p1.x);
+            let seg_min_y = p0.y.min(p1.y);
+            let seg_max_y = p0.y.max(p1.y);
+            if seg_max_x < min_x || seg_min_x > max_x || seg_max_y < min_y || seg_min_y > max_y {
+                continue;
+            }
+            let c0 = cell_of(p0);
+            let c1 = cell_of(p1);
+            let span_x = c0.0.abs_diff(c1.0);
+            let span_y = c0.1.abs_diff(c1.1);
+            if span_x <= 1 && span_y <= 1 && is_seen(&seen, c0) && is_seen(&seen, c1) {
+                continue;
+            }
+            mark(&mut seen, c0);
+            mark(&mut seen, c1);
+            if span_x > 2 || span_y > 2 {
+                mark(&mut seen, ((c0.0 + c1.0) / 2, (c0.1 + c1.1) / 2));
+            }
+            // In reverse walk we push [p1, p0] so reversing each run restores [p0, p1].
+            if let Some(last_run) = out_rev.last_mut()
+                && last_run.color == run.color
+                && last_run
+                    .points
+                    .last()
+                    .is_some_and(|last| same_plot_point(*last, p1))
+            {
+                last_run.points.push(p0);
+            } else {
+                out_rev.push(CachedColoredTrackRun {
+                    color: run.color,
+                    points: vec![p1, p0],
+                });
+            }
+        }
+    }
+    for run in &mut out_rev {
+        run.points.reverse();
+    }
+    out_rev.reverse();
+    out_rev
+}
+
+/// Cull solid track segments to the viewport and skip consecutive points closer
+/// than `0.75` logical px to the previous emitted point.
+fn build_viewport_solid_segments(
+    segments: &[Vec<PlotPoint>],
+    ([raw_min_x, raw_min_y], [raw_max_x, raw_max_y]): ([f64; 2], [f64; 2]),
+    width_px: f32,
+    height_px: f32,
+) -> Vec<Vec<PlotPoint>> {
+    let x_span = raw_max_x - raw_min_x;
+    let y_span = raw_max_y - raw_min_y;
+    if !x_span.is_finite() || !y_span.is_finite() || x_span <= 0.0 || y_span <= 0.0 {
+        return segments.to_vec();
+    }
+    let x_margin = x_span * 0.05;
+    let y_margin = y_span * 0.05;
+    let min_x = raw_min_x - x_margin;
+    let max_x = raw_max_x + x_margin;
+    let min_y = raw_min_y - y_margin;
+    let max_y = raw_max_y + y_margin;
+    let px_per_x = width_px.max(1.0) as f64 / x_span;
+    let px_per_y = height_px.max(1.0) as f64 / y_span;
+    let min_dist_sq = 0.75_f64 * 0.75_f64;
+
+    let mut out = Vec::new();
+    for segment in segments {
+        if segment.is_empty() {
+            continue;
+        }
+        if segment.len() == 1 {
+            let p = segment[0];
+            if p.x >= min_x && p.x <= max_x && p.y >= min_y && p.y <= max_y {
+                out.push(vec![p]);
+            }
+            continue;
+        }
+        let mut cur: Vec<PlotPoint> = Vec::new();
+        let mut last_emitted: Option<PlotPoint> = None;
+        let pair_count = segment.len() - 1;
+        for (i, pair) in segment.windows(2).enumerate() {
+            let p0 = pair[0];
+            let p1 = pair[1];
+            let intersects = !(p0.x.max(p1.x) < min_x
+                || p0.x.min(p1.x) > max_x
+                || p0.y.max(p1.y) < min_y
+                || p0.y.min(p1.y) > max_y);
+            if !intersects {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                    last_emitted = None;
+                }
+                continue;
+            }
+            if cur.is_empty() {
+                cur.push(p0);
+                cur.push(p1);
+                last_emitted = Some(p1);
+                continue;
+            }
+            let p1_outside = p1.x < min_x || p1.x > max_x || p1.y < min_y || p1.y > max_y;
+            let is_end = i + 1 == pair_count;
+            let far_enough = last_emitted.is_none_or(|prev| {
+                let dx = (p1.x - prev.x) * px_per_x;
+                let dy = (p1.y - prev.y) * px_per_y;
+                dx * dx + dy * dy >= min_dist_sq
+            });
+            if p1_outside || is_end || far_enough {
+                cur.push(p1);
+                last_emitted = Some(p1);
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+    }
+    out
+}
+
 impl CachedTrackLine {
     fn build(
         track: &TrackData,
@@ -1137,42 +1435,85 @@ impl CachedTrackLine {
         fingerprint: TrackLineFingerprint,
     ) -> Self {
         let (start, end) = fingerprint.sample_range;
+        let end = end.min(track.x.len());
         let mut solid_segments = Vec::new();
         let mut run = Vec::new();
-        let mut colored_segments = Vec::new();
-        for idx in start..end.min(track.x.len()) {
-            let valid = track.x[idx].is_finite() && track.y[idx].is_finite();
+        let mut colored_segments: Vec<CachedColoredTrackRun> = Vec::new();
+        let mut total_solid_points = 0usize;
+        let mut total_colored_points = 0usize;
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+
+        for idx in start..end {
+            let x = track.x[idx];
+            let y = track.y[idx];
+            let valid = x.is_finite() && y.is_finite();
             if !valid {
                 if !run.is_empty() {
+                    total_solid_points += run.len();
                     solid_segments.push(std::mem::take(&mut run));
                 }
                 continue;
             }
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+            let p0 = PlotPoint::new(x, y);
             if let Some(colors) = colors {
-                if idx + 1 < end.min(track.x.len())
-                    && track.x[idx + 1].is_finite()
-                    && track.y[idx + 1].is_finite()
-                    && let Some(color) = colors.get(idx)
-                {
-                    colored_segments.push(CachedColoredTrackSegment {
-                        color: egui::Color32::from_rgb(color[0], color[1], color[2]),
-                        points: [
-                            PlotPoint::new(track.x[idx], track.y[idx]),
-                            PlotPoint::new(track.x[idx + 1], track.y[idx + 1]),
-                        ],
-                    });
+                if idx + 1 < end {
+                    let nx = track.x[idx + 1];
+                    let ny = track.y[idx + 1];
+                    if nx.is_finite()
+                        && ny.is_finite()
+                        && let Some(raw_color) = colors.get(idx)
+                    {
+                        if x == nx && y == ny {
+                            continue;
+                        }
+                        let p1 = PlotPoint::new(nx, ny);
+                        let color = quantize_track_color(*raw_color);
+                        if let Some(last_run) = colored_segments.last_mut()
+                            && last_run.color == color
+                            && last_run
+                                .points
+                                .last()
+                                .is_some_and(|last| same_plot_point(*last, p0))
+                        {
+                            last_run.points.push(p1);
+                            total_colored_points += 1;
+                        } else {
+                            colored_segments.push(CachedColoredTrackRun {
+                                color,
+                                points: vec![p0, p1],
+                            });
+                            total_colored_points += 2;
+                        }
+                    }
                 }
             } else {
-                run.push(PlotPoint::new(track.x[idx], track.y[idx]));
+                if run.last().is_some_and(|last| same_plot_point(*last, p0)) {
+                    continue;
+                }
+                run.push(p0);
             }
         }
         if !run.is_empty() {
+            total_solid_points += run.len();
             solid_segments.push(run);
         }
+        let bounds =
+            (min_x.is_finite() && max_x.is_finite() && min_y.is_finite() && max_y.is_finite())
+                .then_some(([min_x, min_y], [max_x, max_y]));
         Self {
             fingerprint,
+            bounds,
             solid_segments,
             colored_segments,
+            total_solid_points,
+            total_colored_points,
         }
     }
 }
@@ -1549,8 +1890,11 @@ mod tests {
                 colors_len: 4,
                 sample_range: (0, 2),
             },
+            bounds: Some(([0.0, 0.0], [0.0, 0.0])),
             solid_segments: vec![vec![PlotPoint::new(0.0, 0.0)]],
             colored_segments: Vec::new(),
+            total_solid_points: 1,
+            total_colored_points: 0,
         });
         panel.cursor_marker_cache = Some(CachedTrackMarker {
             fingerprint: TrackMarkerFingerprint {
@@ -1572,6 +1916,7 @@ mod tests {
         panel.clear_cache();
 
         assert!(panel.track_line_cache.is_none());
+        assert!(panel.viewport_line_cache.is_none());
         assert!(panel.cursor_marker_cache.is_none());
         assert!(panel.sector_marker_cache.is_none());
     }
@@ -1587,8 +1932,11 @@ mod tests {
                 colors_len: 4,
                 sample_range: (0, 2),
             },
+            bounds: Some(([0.0, 0.0], [0.0, 0.0])),
             solid_segments: vec![vec![PlotPoint::new(0.0, 0.0)]],
             colored_segments: Vec::new(),
+            total_solid_points: 1,
+            total_colored_points: 0,
         });
         panel.cursor_marker_cache = Some(CachedTrackMarker {
             fingerprint: TrackMarkerFingerprint {
@@ -1602,6 +1950,131 @@ mod tests {
         panel.invalidate_color_cache();
 
         assert!(panel.track_line_cache.is_none());
+        assert!(panel.viewport_line_cache.is_none());
         assert!(panel.cursor_marker_cache.is_some());
+    }
+
+    #[test]
+    fn colored_track_coalesces_smooth_rainbow_runs_and_preserves_gaps_and_joins() {
+        let n = 10_000usize;
+        let mut x = Vec::with_capacity(n);
+        let mut y = Vec::with_capacity(n);
+        let mut time = Vec::with_capacity(n);
+        let mut colors = Vec::with_capacity(n);
+        for i in 0..n {
+            if i == 5_000 {
+                x.push(f64::NAN);
+                y.push(f64::NAN);
+            } else {
+                let angle = i as f64 / n as f64 * std::f64::consts::TAU;
+                x.push(angle.cos());
+                y.push(angle.sin());
+            }
+            time.push(i as f64 * 0.05);
+            let hue = (i as f32 / n as f32) * 240.0;
+            let (r, g, b) = i3rs_core::track::hsv_to_rgb(hue, 1.0, 1.0);
+            colors.push([r, g, b, 255]);
+        }
+        let track = TrackData::from_normalized_parts(x, y, time, 20.0);
+        let fp = TrackLineFingerprint {
+            track_ptr: 0,
+            track_len: n,
+            colors_ptr: 0,
+            colors_len: n,
+            sample_range: (0, n),
+        };
+        let cached = CachedTrackLine::build(&track, Some(&colors), fp);
+        assert!(
+            cached.colored_segments.len() < n / 20,
+            "expected >20x coalescing, got {} runs",
+            cached.colored_segments.len()
+        );
+        // No point in any run should be non-finite.
+        for run in &cached.colored_segments {
+            assert!(run.points.len() >= 2);
+            assert!(
+                run.points
+                    .iter()
+                    .all(|p| p.x.is_finite() && p.y.is_finite())
+            );
+        }
+        // Adjacent runs on the same side of the NaN gap share their exact join point.
+        let mut joins_found = 0usize;
+        let mut gap_breaks = 0usize;
+        for pair in cached.colored_segments.windows(2) {
+            if same_plot_point(*pair[0].points.last().unwrap(), pair[1].points[0]) {
+                joins_found += 1;
+            } else {
+                gap_breaks += 1;
+            }
+        }
+        assert!(joins_found > 0);
+        assert_eq!(gap_breaks, 1);
+    }
+
+    #[test]
+    fn viewport_dedup_bounds_overlapping_40_lap_colored_track_and_expands_on_zoom() {
+        let laps = 40usize;
+        let pts_per_lap = 2_500usize;
+        let n = laps * pts_per_lap;
+        let mut x = Vec::with_capacity(n);
+        let mut y = Vec::with_capacity(n);
+        let mut time = Vec::with_capacity(n);
+        let mut colors = Vec::with_capacity(n);
+        for lap in 0..laps {
+            for j in 0..pts_per_lap {
+                let t = j as f64 / pts_per_lap as f64 * std::f64::consts::TAU;
+                x.push(t.cos() + (lap % 3) as f64 * 0.0001);
+                y.push(t.sin());
+                time.push((lap * pts_per_lap + j) as f64 * 0.05);
+                let hue = ((j as f32 / pts_per_lap as f32) * 240.0).clamp(0.0, 240.0);
+                let (r, g, b) = i3rs_core::track::hsv_to_rgb(hue, 1.0, 1.0);
+                colors.push([r, g, b, 255]);
+            }
+        }
+        let track = TrackData::from_normalized_parts(x, y, time, 20.0);
+        let fp = TrackLineFingerprint {
+            track_ptr: 0,
+            track_len: n,
+            colors_ptr: 0,
+            colors_len: n,
+            sample_range: (0, n),
+        };
+        let cached = CachedTrackLine::build(&track, Some(&colors), fp);
+        let bounds = cached.bounds.unwrap();
+        let full = build_viewport_colored_runs(&cached.colored_segments, bounds, 800.0, 600.0);
+        assert!(
+            full.len() < cached.colored_segments.len() / 2 || full.len() < 1_000,
+            "expected massive reduction on 40-lap track, got {} runs (from {} coalesced / {} raw segments)",
+            full.len(),
+            cached.colored_segments.len(),
+            n
+        );
+        assert!(
+            full.len() * 100 < n,
+            "expected >100x fewer Line items than 100k raw segments, got {}",
+            full.len()
+        );
+        // Zooming into a small corner keeps points only inside/near that viewport.
+        let zoom_bounds = ([0.85, -0.15], [1.05, 0.15]);
+        let zoomed =
+            build_viewport_colored_runs(&cached.colored_segments, zoom_bounds, 800.0, 600.0);
+        assert!(!zoomed.is_empty());
+        assert!(zoomed.iter().flat_map(|r| &r.points).all(|p| p.x > 0.7));
+    }
+
+    #[test]
+    fn quantize_track_color_preserves_full_saturation_and_solid_cull_keeps_crossing_segments() {
+        assert_eq!(
+            quantize_track_color([255, 0, 128, 255]),
+            egui::Color32::from_rgb(255, 0, 128)
+        );
+        let segment = vec![PlotPoint::new(0.0, 0.0), PlotPoint::new(1.0, 0.0)];
+        let zoomed =
+            build_viewport_solid_segments(&[segment], ([0.4, -0.1], [0.6, 0.1]), 800.0, 600.0);
+        assert_eq!(zoomed.len(), 1);
+        assert_eq!(zoomed[0].len(), 2);
+        assert_eq!(zoomed[0][0], PlotPoint::new(0.0, 0.0));
+        assert_eq!(zoomed[0][1], PlotPoint::new(1.0, 0.0));
     }
 }

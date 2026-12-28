@@ -81,15 +81,110 @@ impl SharedState {
             })
             .unwrap_or_else(|| self.laps.clone())
     }
+    fn has_legacy_recording_scopes(&self) -> bool {
+        self.channel_settings
+            .mappings
+            .iter()
+            .any(|m| m.recording.as_deref().is_some_and(|r| r.starts_with("ld:")))
+            || self
+                .channel_settings
+                .constants
+                .iter()
+                .any(|c| c.recording.starts_with("ld:"))
+            || self.math_channels.iter().any(|mc| {
+                mc.options
+                    .recording
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("ld:"))
+            })
+    }
+    pub(crate) fn migrate_recording_scopes_for_ld(&mut self, ld: &i3rs_core::LdFile) -> bool {
+        if !self.has_legacy_recording_scopes() {
+            return false;
+        }
+        let legacy_id = ld.legacy_recording_id().to_string();
+        let new_id = ld.recording_id().to_string();
+        let mut changed = false;
+
+        let existing_mappings: std::collections::HashSet<String> = self
+            .channel_settings
+            .mappings
+            .iter()
+            .filter(|m| m.recording.as_deref() == Some(new_id.as_str()))
+            .map(|m| m.original.clone())
+            .collect();
+        self.channel_settings.mappings.retain_mut(|m| {
+            if m.recording.as_deref() == Some(legacy_id.as_str()) {
+                changed = true;
+                if existing_mappings.contains(&m.original) {
+                    return false;
+                }
+                m.recording = Some(new_id.clone());
+            }
+            true
+        });
+
+        let existing_constants: std::collections::HashSet<String> = self
+            .channel_settings
+            .constants
+            .iter()
+            .filter(|c| c.recording == new_id)
+            .map(|c| c.name.clone())
+            .collect();
+        self.channel_settings.constants.retain_mut(|c| {
+            if c.recording == legacy_id {
+                changed = true;
+                if existing_constants.contains(&c.name) {
+                    return false;
+                }
+                c.recording = new_id.clone();
+            }
+            true
+        });
+
+        for mc in &mut self.math_channels {
+            if mc.options.recording.as_deref() == Some(legacy_id.as_str()) {
+                mc.options.recording = Some(new_id.clone());
+                mc.data = None;
+                mc.evaluation_key = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+    pub(crate) fn ensure_recording_migrated(&mut self, ld: &i3rs_core::LdFile) {
+        if self.recording_analyses.keys().any(|k| k.starts_with("ld:")) {
+            let key = ld.recording_id().to_string();
+            let legacy_key = ld.legacy_recording_id().to_string();
+            if let Some(mut analysis) = self.recording_analyses.remove(&legacy_key) {
+                match analysis.migrate_sample_clock(ld) {
+                    Ok(_) => {
+                        self.recording_analyses.insert(key, analysis);
+                    }
+                    Err(error) => {
+                        self.message(format!("Ignored saved recording analysis: {error}"));
+                    }
+                }
+            }
+        }
+        self.migrate_recording_scopes_for_ld(ld);
+    }
+    pub(crate) fn analysis_for_ld(&mut self, ld: &i3rs_core::LdFile) -> Option<&RecordingAnalysis> {
+        self.ensure_recording_migrated(ld);
+        self.recording_analyses.get(ld.recording_id())
+    }
     /// Saved workspace entries for other recordings are checked when their file
     /// becomes available, including when it is opened only as a comparison.
     pub(crate) fn migrate_current_analysis(&mut self) {
-        let key = self.recording_key().to_string();
-        let Some(ld) = &self.ld_file else { return };
+        let Some(ld) = self.ld_file.clone() else {
+            return;
+        };
+        let key = ld.recording_id().to_string();
+        self.ensure_recording_migrated(&ld);
         let Some(mut analysis) = self.recording_analyses.get(&key).cloned() else {
             return;
         };
-        match analysis.migrate_sample_clock(ld) {
+        match analysis.migrate_sample_clock(&ld) {
             Ok(true) => {
                 self.recording_analyses.insert(key, analysis);
             }
@@ -495,5 +590,28 @@ mod tests {
             |ui| editor.show(ui.ctx(), &mut shared),
         );
         output.textures_delta.clear();
+    }
+    #[test]
+    fn legacy_workspace_analysis_replaces_existing_ld2_entry_for_same_recording() {
+        let mut shared = state();
+        let ld = shared.ld_file.clone().unwrap();
+        let legacy_id = ld.legacy_recording_id().to_owned();
+        let new_id = ld.recording_id().to_owned();
+        assert!(shared.recording_analyses.contains_key(&new_id));
+        shared
+            .recording_analyses
+            .get_mut(&new_id)
+            .unwrap()
+            .details
+            .notes = "Stale session entry".into();
+
+        let mut legacy = RecordingAnalysis::from_laps(legacy_id.clone(), ld.duration_secs(), &[]);
+        legacy.details.notes = "Legacy workspace edit".into();
+        shared.recording_analyses.insert(legacy_id.clone(), legacy);
+
+        let resolved = shared.analysis_for_ld(&ld).unwrap();
+        assert_eq!(resolved.recording, new_id);
+        assert_eq!(resolved.details.notes, "Legacy workspace edit");
+        assert!(!shared.recording_analyses.contains_key(&legacy_id));
     }
 }

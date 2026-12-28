@@ -207,8 +207,8 @@ pub fn suspension_summary(velocity: &[f64], deadband: f64) -> SuspensionSummary 
         bump_count: bump,
         rebound_count: rebound,
         stationary_count: stationary,
-        bump_mean: (bump > 0).then(|| bs / bump as f64),
-        rebound_mean: (rebound > 0).then(|| rs / rebound as f64),
+        bump_mean: (bump > 0).then_some(bs / bump as f64),
+        rebound_mean: (rebound > 0).then_some(rs / rebound as f64),
     }
 }
 

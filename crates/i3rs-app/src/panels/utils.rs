@@ -54,6 +54,35 @@ pub struct DisplayTransformFingerprint {
     pub unit: Option<String>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct OverlayChannelKey {
+    pub data_ptr: usize,
+    pub data_len: usize,
+    pub freq_bits: u64,
+    pub interpolation: i3rs_core::Interpolation,
+    pub scale_bits: u64,
+    pub offset_bits: u64,
+    pub name: String,
+    pub unit: String,
+    pub dec_places: i16,
+}
+
+impl OverlayChannelKey {
+    pub fn from_info(info: &PlottedChannelInfo) -> Self {
+        Self {
+            data_ptr: info.data.as_ptr() as usize,
+            data_len: info.data.len(),
+            freq_bits: info.freq.to_bits(),
+            interpolation: info.interpolation,
+            scale_bits: info.display_scale.to_bits(),
+            offset_bits: info.display_offset.to_bits(),
+            name: info.name.clone(),
+            unit: info.unit.clone(),
+            dec_places: info.dec_places,
+        }
+    }
+}
+
 /// Resolve channel metadata (name, unit, freq, dec_places, enum_labels) from a ChannelId.
 pub fn resolve_channel_display_meta(id: ChannelId, shared: &SharedState) -> ChannelDisplayMeta {
     match id {
@@ -297,7 +326,7 @@ pub fn channel_picker(
                             }
                         }
                     }
-                    for candidate in shared.channel_catalog().iter().filter(|c| {
+                    for candidate in shared.cached_channel_catalog().iter().filter(|c| {
                         matches!(
                             c.key,
                             i3rs_core::ChannelKey::Constant(_)
@@ -634,6 +663,49 @@ pub fn refresh_plotted_channel(channel: &mut PlottedChannel, shared: &SharedStat
     }
 }
 
+/// Resolve a plotted channel's interpolation policy without cloning metadata/data.
+pub fn resolve_plotted_channel_interpolation(
+    channel: &PlottedChannel,
+    shared: &SharedState,
+) -> i3rs_core::channels::Interpolation {
+    match channel.channel_id {
+        ChannelId::Analysis(i) => {
+            let reference = shared
+                .unresolved_references
+                .borrow()
+                .get(i)
+                .map(|r| r.0.clone())
+                .unwrap_or_default();
+            if matches!(
+                shared.resolve_analysis_reference(&reference),
+                i3rs_core::ChannelResolution::Resolved {
+                    key: i3rs_core::ChannelKey::Generated(_),
+                    ..
+                }
+            ) {
+                i3rs_core::Interpolation::Linear
+            } else {
+                i3rs_core::Interpolation::Previous
+            }
+        }
+        ChannelId::Unresolved(_) => Default::default(),
+        ChannelId::Physical(idx) => shared
+            .ld_file
+            .as_ref()
+            .and_then(|ld| ld.channels.get(idx))
+            .and_then(|ch| {
+                shared
+                    .channel_settings
+                    .mapping(&ch.name, shared.recording_key())
+            })
+            .map_or(Default::default(), |m| m.interpolation),
+        ChannelId::Math(idx) => shared
+            .math_channels
+            .get(idx)
+            .map_or(Default::default(), |mc| mc.options.interpolation),
+    }
+}
+
 /// Build readout metadata for a plotted channel.
 pub fn build_plotted_channel_info(
     channel: &PlottedChannel,
@@ -651,42 +723,7 @@ pub fn build_plotted_channel_info(
         data: channel.data.clone(),
         display_scale: channel.display_scale,
         display_offset: channel.display_offset,
-        interpolation: match channel.channel_id {
-            ChannelId::Analysis(i) => {
-                let reference = shared
-                    .unresolved_references
-                    .borrow()
-                    .get(i)
-                    .map(|r| r.0.clone())
-                    .unwrap_or_default();
-                if matches!(
-                    shared.resolve_analysis_reference(&reference),
-                    i3rs_core::ChannelResolution::Resolved {
-                        key: i3rs_core::ChannelKey::Generated(_),
-                        ..
-                    }
-                ) {
-                    i3rs_core::Interpolation::Linear
-                } else {
-                    i3rs_core::Interpolation::Previous
-                }
-            }
-            ChannelId::Unresolved(_) => Default::default(),
-            ChannelId::Physical(idx) => shared
-                .ld_file
-                .as_ref()
-                .and_then(|ld| ld.channels.get(idx))
-                .and_then(|ch| {
-                    shared
-                        .channel_settings
-                        .mapping(&ch.name, shared.recording_key())
-                })
-                .map_or(Default::default(), |m| m.interpolation),
-            ChannelId::Math(idx) => shared
-                .math_channels
-                .get(idx)
-                .map_or(Default::default(), |mc| mc.options.interpolation),
-        },
+        interpolation: resolve_plotted_channel_interpolation(channel, shared),
         enum_labels,
     }
 }

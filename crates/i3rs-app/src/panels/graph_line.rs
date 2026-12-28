@@ -3,10 +3,9 @@
 //! Analysis and cursor reads continue to use the original channel arrays.
 use egui_plot::PlotPoint;
 
-// Ordinary lap views stay at native resolution even if several samples share a
-// pixel. Only large, densely packed traces need to bound drawing work.
-const NATIVE_POINT_LIMIT: usize = 100_000;
-const POINTS_PER_PIXEL_LIMIT: usize = 8;
+// Keep native resolution when a trace has at most POINTS_PER_PIXEL_LIMIT
+// samples per physical pixel column; reduce denser views to first/min/max/last.
+const POINTS_PER_PIXEL_LIMIT: usize = 4;
 
 /// Keep actual first/min/max/last samples per physical pixel column, in original
 /// order. Never average values or move extrema to a synthetic bucket timestamp.
@@ -20,9 +19,8 @@ pub(super) fn display_trace_points(
 ) -> Vec<PlotPoint> {
     let span = x_max - x_min;
     let len = points.len();
-    if len <= NATIVE_POINT_LIMIT
+    if pixel_columns == 0
         || len <= pixel_columns.saturating_mul(POINTS_PER_PIXEL_LIMIT)
-        || pixel_columns == 0
         || !span.is_finite()
         || span <= 0.0
     {
@@ -127,15 +125,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lap_sized_views_keep_every_sample() {
-        let points: Vec<_> = (0..20_000)
-            .map(|i| PlotPoint::new(i as f64 / 100., (i % 7) as f64))
+    fn sparse_views_keep_every_sample() {
+        let points: Vec<_> = (0..400)
+            .map(|i| PlotPoint::new(i as f64 / 2., (i % 7) as f64))
             .collect();
         let copy = points.clone();
         assert_eq!(
             display_trace_points(points.into_iter(), 0., 200., 100),
             copy
         );
+
+        let zoomed: Vec<_> = (0..2_400)
+            .map(|i| PlotPoint::new(i as f64 / 100., (i % 13) as f64))
+            .collect();
+        let copy = zoomed.clone();
+        assert_eq!(
+            display_trace_points(zoomed.into_iter(), 0., 24., 1_200),
+            copy
+        );
+    }
+
+    #[test]
+    fn medium_dense_78k_trace_reduces_without_100k_bypass() {
+        let mut points: Vec<_> = (0..78_364)
+            .map(|i| PlotPoint::new(i as f64 / 20.0, (i % 19) as f64))
+            .collect();
+        points[1_234].y = 500.0;
+        points[1_235].y = -250.0;
+        let x_max = 78_363.0 / 20.0;
+        let reduced = display_trace_points(points.clone().into_iter(), 0.0, x_max, 1_200);
+        assert!(reduced.len() <= 4_800, "got {} points", reduced.len());
+        assert_eq!(reduced.first(), points.first());
+        assert_eq!(reduced.last(), points.last());
+        assert!(reduced.contains(&points[1_234]));
+        assert!(reduced.contains(&points[1_235]));
     }
 
     #[test]

@@ -176,7 +176,7 @@ impl OutputUi {
             if shared
                 .ld_file
                 .as_ref()
-                .is_none_or(|ld| ld.recording_id() != analysis.recording)
+                .is_none_or(|ld| !ld.matches_recording_id(&analysis.recording))
             {
                 self.browser_status = "Recording changed; refresh the index".into();
             } else if let Err(e) = shared.apply_recording_analysis(analysis) {
@@ -356,13 +356,25 @@ impl OutputUi {
     }
     fn queue_main(
         &mut self,
-        shared: &SharedState,
+        shared: &mut SharedState,
         log: &i3rs_core::log_index::IndexedLog,
         range: Option<usize>,
     ) -> Result<PathBuf, String> {
+        let mut lookup_key = log.analysis.recording.clone();
+        if (shared
+            .recording_analyses
+            .keys()
+            .any(|k| k.starts_with("ld:"))
+            || log.analysis.recording.starts_with("ld:"))
+            && let Ok(ld) = LdFile::open(&log.path)
+            && ld.matches_recording_id(&log.analysis.recording)
+        {
+            shared.ensure_recording_migrated(&ld);
+            lookup_key = ld.recording_id().to_owned();
+        }
         let analysis = shared
             .snapshot_recording_analysis()
-            .get(&log.analysis.recording)
+            .get(&lookup_key)
             .cloned()
             .unwrap_or_else(|| log.analysis.clone());
         let range = indexed_range(&log.analysis, &analysis, range)?;
@@ -378,14 +390,19 @@ impl OutputUi {
     ) -> Result<(), String> {
         use crate::panels::graph::{LapOverlay, OverlaySession, OverlaySource};
         let ld = Arc::new(LdFile::open(&log.path)?);
-        if ld.recording_id() != log.analysis.recording {
+        if !ld.matches_recording_id(&log.analysis.recording) {
             return Err("Recording changed; refresh the index".into());
         }
-        let analysis = shared
-            .recording_analyses
-            .entry(log.analysis.recording.clone())
-            .or_insert_with(|| log.analysis.clone())
-            .clone();
+        let analysis = if let Some(existing) = shared.analysis_for_ld(&ld) {
+            existing.clone()
+        } else {
+            let mut analysis = log.analysis.clone();
+            analysis.migrate_sample_clock(&ld)?;
+            shared
+                .recording_analyses
+                .insert(analysis.recording.clone(), analysis.clone());
+            analysis
+        };
         let range = indexed_range(&log.analysis, &analysis, Some(range))?.unwrap();
         let idx = if let Some(i) = shared
             .comparisons
@@ -698,7 +715,8 @@ fn make_device_reference(
     bounds: (f64, f64),
 ) -> Result<i3rs_core::reference_lap::ReferenceLap, String> {
     analysis.validate()?;
-    if analysis.recording != ld.recording_id() || shared.recording_key() != ld.recording_id() {
+    if !ld.matches_recording_id(&analysis.recording) || shared.recording_key() != ld.recording_id()
+    {
         return Err("Reference analysis belongs to another recording".into());
     }
     let (data, rate, unit) = crate::comparison::evaluate_channel(shared, "MoTeC::Corr Dist")?;
@@ -822,7 +840,7 @@ fn source(shared: &mut SharedState, source: usize) -> Result<OutputSource, Strin
             )
         }
     };
-    let mut a = if let Some(a) = shared.recording_analyses.get(ld.recording_id()) {
+    let mut a = if let Some(a) = shared.analysis_for_ld(&ld) {
         a.clone()
     } else {
         let (saved, warning) = path
@@ -1345,7 +1363,7 @@ mod contract_tests {
                 initialized: true,
                 ..Default::default()
             };
-            let result = output.queue_main(&shared, &log, Some(1));
+            let result = output.queue_main(&mut shared, &log, Some(1));
             if edit == 3 {
                 assert!(result.is_err());
                 assert!(output.pending_main.is_none());
@@ -1363,7 +1381,7 @@ mod contract_tests {
                 assert_eq!(shared.range_selection().range_id, Some(requested.clone()));
             }
             // Opening the entire recording has no range identity to remap.
-            output.queue_main(&shared, &log, None).unwrap();
+            output.queue_main(&mut shared, &log, None).unwrap();
             assert!(output.pending_main.unwrap().2.is_none());
         }
     }
@@ -1687,5 +1705,99 @@ mod reopen_selection_tests {
                 Some(format!("new-{selected}"))
             );
         }
+    }
+
+    #[test]
+    fn legacy_non_active_analysis_migrates_in_add_overlay_source_and_queue_main() {
+        let mut shared = SharedState::new();
+        let dir =
+            std::env::temp_dir().join(format!("i3rs-legacy-non-active-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let other_path = dir.join("other.ld");
+        std::fs::copy(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../test_data/VIR_LAP.ld"),
+            &other_path,
+        )
+        .unwrap();
+        let other_ld = Arc::new(LdFile::open(&other_path).unwrap());
+        let legacy_id = other_ld.legacy_recording_id().to_owned();
+        let new_id = other_ld.recording_id().to_owned();
+        assert_ne!(legacy_id, new_id);
+
+        // Build a saved legacy ld: analysis with an edited range name and bounds.
+        let mut legacy_analysis = i3rs_core::ranges::RecordingAnalysis::from_laps(
+            legacy_id.clone(),
+            other_ld.duration_secs(),
+            &[],
+        );
+        legacy_analysis
+            .ranges
+            .push(i3rs_core::ranges::AnalysisRange {
+                id: "edited-range".into(),
+                name: "Edited Lap".into(),
+                start: 1.0,
+                end: 5.0,
+                kind: i3rs_core::ranges::RangeKind::Lap,
+                trust: i3rs_core::ranges::Trust::Trusted,
+                comment: String::new(),
+                reaction_time: None,
+            });
+        let indexed = i3rs_core::log_index::IndexedLog {
+            path: other_path.clone(),
+            modified: 0,
+            size: std::fs::metadata(&other_path).unwrap().len(),
+            date: String::new(),
+            time: String::new(),
+            driver: String::new(),
+            venue: String::new(),
+            vehicle: String::new(),
+            event: String::new(),
+            duration: other_ld.duration_secs(),
+            channels: other_ld.channels.len(),
+            analysis: legacy_analysis.clone(),
+        };
+
+        // 1. queue_main migrates saved legacy entry and preserves its edited range ID.
+        shared
+            .recording_analyses
+            .insert(legacy_id.clone(), legacy_analysis.clone());
+        let mut output = OutputUi {
+            initialized: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            output.queue_main(&mut shared, &indexed, Some(0)).unwrap(),
+            other_path
+        );
+        assert_eq!(
+            output.pending_main.as_ref().unwrap().2.as_deref(),
+            Some("edited-range")
+        );
+        assert!(!shared.recording_analyses.contains_key(&legacy_id));
+        assert!(shared.recording_analyses.contains_key(&new_id));
+
+        // 2. add_overlay migrates a fresh legacy entry and populates session with edited bounds.
+        shared.recording_analyses.clear();
+        shared
+            .recording_analyses
+            .insert(legacy_id.clone(), legacy_analysis.clone());
+        output.add_overlay(&mut shared, &indexed, 0).unwrap();
+        assert!(!shared.recording_analyses.contains_key(&legacy_id));
+        assert!(shared.recording_analyses.contains_key(&new_id));
+        assert_eq!(shared.comparisons.overlays.len(), 1);
+        assert_eq!(shared.comparisons.sessions[0].laps[0].name, "Edited Lap");
+
+        // 3. source() migrates a legacy entry without triggering "Overlay range changed".
+        shared.recording_analyses.clear();
+        shared
+            .recording_analyses
+            .insert(legacy_id.clone(), legacy_analysis);
+        let (_, loaded, bounds) = source(&mut shared, 1).unwrap();
+        assert_eq!(loaded.recording, new_id);
+        assert_eq!(loaded.selected_range.as_deref(), Some("edited-range"));
+        assert_eq!(bounds, Some((1.0, 5.0)));
+        assert!(!shared.recording_analyses.contains_key(&legacy_id));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

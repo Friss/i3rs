@@ -19,6 +19,29 @@ pub struct PreparedFilter {
     pub key: String,
 }
 impl PreparedFilter {
+    pub fn compute_key(
+        gate_expr: &str,
+        trusted_ranges: &Option<Vec<(f64, f64)>>,
+        constant: Option<f64>,
+        available: bool,
+        gate: Option<&crate::state::PlottedChannelInfo>,
+    ) -> String {
+        format!(
+            "{}:{:?}:{:?}:{}:{:?}",
+            gate_expr,
+            trusted_ranges,
+            constant.map(f64::to_bits),
+            available,
+            gate.map(|g| (
+                g.data.as_ptr() as usize,
+                g.data.len(),
+                g.freq.to_bits(),
+                g.display_scale.to_bits(),
+                g.display_offset.to_bits(),
+                g.interpolation
+            ))
+        )
+    }
     pub fn includes(&self, time: f64) -> bool {
         self.available
             && self.constant.is_none_or(i3rs_core::component_gate_includes)
@@ -123,19 +146,12 @@ impl ComponentFilter {
         if !trusted {
             ui.weak("Selected range is not trusted; no samples included");
         }
-        let key = format!(
-            "{}:{:?}:{:?}:{}:{:?}",
-            self.gate,
-            trusted_ranges,
+        let key = PreparedFilter::compute_key(
+            &self.gate,
+            &trusted_ranges,
             constant,
             ready,
-            gate.as_ref().map(|g| (
-                g.data.as_ptr() as usize,
-                g.freq,
-                g.display_scale.to_bits(),
-                g.display_offset.to_bits(),
-                g.interpolation
-            ))
+            gate.as_ref(),
         );
         PreparedFilter {
             gate,
